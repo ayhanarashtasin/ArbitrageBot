@@ -109,7 +109,8 @@ class BlofinPrivate(PrivateClient):
             if code in REQUEST:
                 raise ExchangeRequestError(message)
             if lookup:
-                raise OrderNotFound(message)  # the "order does not exist" code for queries is not documented
+                # Undocumented lookup errors are not evidence of absence (or permission to resend).
+                raise ExchangeRequestError(message)
             raise OrderRejected(message) if order else ExchangeError(message)
         return data.get("data")
 
@@ -207,6 +208,7 @@ class BlofinPrivate(PrivateClient):
 
     async def get_order(self, meta: InstrumentMeta, client_order_id: str) -> OrderState:
         vid = venue_client_id(client_order_id)
+        lookup_error = None
         try:
             data = await self._call("GET", "/api/v1/trade/order-detail", {"instId": meta.symbol, "clientOrderId": vid},
                                     lookup=True)
@@ -214,11 +216,15 @@ class BlofinPrivate(PrivateClient):
                 return self._order(data[0] if isinstance(data, list) else data, meta)
         except OrderNotFound:
             pass
+        except ExchangeRequestError as exc:
+            lookup_error = exc  # history may positively identify a finished order, never prove this error absent
         # finished orders: search the recent history (it has no client id filter)
         rows = await self._call("GET", "/api/v1/trade/orders-history", {"instId": meta.symbol, "limit": 100}) or []
         for o in rows:
             if o.get("clientOrderId") == vid:
                 return self._order(o, meta)
+        if lookup_error is not None:
+            raise lookup_error
         raise OrderNotFound(f"{self.name}: no order {client_order_id} in open orders or the last 100 finished orders")
 
     async def fills(self, meta: InstrumentMeta, *, order_id: str | None = None,

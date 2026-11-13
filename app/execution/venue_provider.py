@@ -81,6 +81,12 @@ class PaperVenueProvider(VenueProvider):
             state = self._repo.load_paper_account(venue.paper_key)  # type: ignore[attr-defined]
             if state is not None:
                 venue.restore(state)
+            expected = sum(((o.filled_quantity if o.side == "BUY" else -o.filled_quantity)
+                            for o in self._repo.orders_for(trade_row.id) if o.leg == role), D(0))
+            held = venue.snapshot()["positions"].get(symbol, {}).get("q", "0")
+            if abs(D(held) - expected) >= meta.qty_step / 2:
+                raise UnsupportedVenue(f"paper {trade_row.id} {role}: account snapshot and saved executions disagree; "
+                                       "manual reconciliation required")
             legs.append(Leg(role, venue, meta))
         return legs[0], legs[1]
 
@@ -178,3 +184,17 @@ class LiveVenueProvider(VenueProvider):
         if src is None:
             raise UnsupportedVenue(f"no executable adapter for venue {zd_venue!r}")
         return src
+
+    async def closed_funding(self, trade_row, role: str):
+        """Read settlements only. Never rebuild/resync a closed leg against a subsequently reused symbol."""
+        from app.persistence.models import as_utc
+        venue_name = trade_row.long_venue if role == "long" else trade_row.short_venue
+        symbol = trade_row.long_symbol if role == "long" else trade_row.short_symbol
+        source = self._source(venue_name)
+        client = self.clients.get(source.name)
+        if client is None:
+            raise UnsupportedVenue(f"{venue_name}: no credentials for settlement reconciliation")
+        meta = await source.get_instrument_metadata(symbol)
+        payments = await client.funding_income(meta, since=as_utc(trade_row.opened_at))
+        return source.name, symbol, [p for p in payments
+            if as_utc(trade_row.opened_at) <= p.time <= as_utc(trade_row.closed_at)]

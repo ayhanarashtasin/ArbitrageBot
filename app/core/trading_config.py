@@ -43,6 +43,7 @@ REQUIRED_BEFORE_LIVE = (
     "max_concurrent_trades", "max_total_gross_notional_usd", "max_notional_per_venue_usd",
     "max_notional_per_asset_usd",
     "normal_exit_policy",
+    "max_daily_realized_loss_usd", "max_consecutive_losses", "loss_reentry_cooldown_minutes",
 )
 
 # Paper-only suggestions. Each has a one-line reason so a reviewer can challenge it.
@@ -84,6 +85,8 @@ DESIGN_DEFAULTS: dict[str, tuple[object, str]] = {
     "normal_exit_duration_minutes": (120, "paired TWAP reduction time for a normal exit"),
     # One sweep cycle is about 7 min of sweeping plus the 15 min pause: a shorter limit would leave the one-minute watch
     # blocked on "Zero Delta data stale" for part of every cycle while the direct venue data is perfectly fresh.
+    # Dash source only: the PostgreSQL source replaces this and scan_interval_seconds (bootstrap.py: hourly sweeps,
+    # 60 + refresh minute + grace minutes of allowed age).
     "zero_delta_max_age_seconds": (1800, "Zero Delta data older than this blocks new entries (one sweep cycle + margin)"),
     "zero_delta_history_max_lag_hours": (D(3), "hourly chart data whose newest point is older than this is stale"),
     "selection_count": (3, "how many best pairs are selected each scan (1 to 3 recommended)"),
@@ -93,7 +96,7 @@ DESIGN_DEFAULTS: dict[str, tuple[object, str]] = {
     # BounceBit at $0.0096 on Binance and BlackBerry stock at $8.67 on Trade.xyz). Two legs whose prices differ by
     # more than this are not a hedge of one underlying; a real cross-venue basis is far below 1 %.
     "max_leg_price_gap_pct": (D(5), "both legs must price the same underlying: mid prices within 5 % of each other"),
-    "scan_interval_seconds": (900, "pause between full sweeps of every coin (a sweep itself takes several minutes)"),
+    "scan_interval_seconds": (900, "dash source: pause between full sweeps of every coin (PostgreSQL source: hourly)"),
     "sweep_concurrency": (2, "coins fetched from Zero Delta at the same time: gentle on its servers"),
     "sweep_delay_seconds": (D("0.3"), "pause after each coin request, to stay well inside Zero Delta's rate limits"),
     "paper_account_equity_multiple": (D(1), "simulated equity per side = notional / leverage x this; 1 = a true 4x account"),
@@ -184,6 +187,10 @@ class ResolvedParams(BaseModel):
     entry_slice_gates: bool
     watch_interval_seconds: int
     shadow_paper_enabled: bool
+    # None means unconfigured in paper mode, never a guessed risk budget. Explicit values required for live.
+    max_daily_realized_loss_usd: Decimal | None = None
+    max_consecutive_losses: int | None = None
+    loss_reentry_cooldown_minutes: int | None = None
     # provenance: field name -> "explicit" | "paper_default" | "provider_default" | "locked"
     provenance: dict[str, str] = Field(default_factory=dict)
 
@@ -206,6 +213,8 @@ class TradingSettings(BaseSettings):
     telegram_enabled: bool = False
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
+    # Lowest severity sent to Telegram (every alert is still stored and logged): info | warning | critical
+    telegram_min_severity: Literal["info", "warning", "critical"] = "info"
 
     # locked (cannot be loosened)
     max_allowed_leverage: Decimal = LOCKED_MAX_LEVERAGE
@@ -264,6 +273,9 @@ class TradingSettings(BaseSettings):
     entry_slice_gates: bool | None = None
     watch_interval_seconds: int | None = None
     shadow_paper_enabled: bool | None = None
+    max_daily_realized_loss_usd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+    max_consecutive_losses: int | None = Field(default=None, ge=1)
+    loss_reentry_cooldown_minutes: int | None = Field(default=None, ge=0)
 
     # Stock earnings calendar: automatic (Nasdaq's public calendar) plus an optional CSV of symbol,date rows that
     # adds dates the automatic source cannot know (for example Korean or Hong Kong listed stocks).
@@ -352,7 +364,9 @@ class TradingSettings(BaseSettings):
             if name in ("run_mode", "provenance"):
                 continue
             value = getattr(self, name)
-            if name in PAPER_DEFAULTS or name in DESIGN_DEFAULTS:
+            if name in ("max_daily_realized_loss_usd", "max_consecutive_losses", "loss_reentry_cooldown_minutes"):
+                provenance[name] = "explicit" if value is not None else "unconfigured"
+            elif name in PAPER_DEFAULTS or name in DESIGN_DEFAULTS:
                 if value is None:
                     value = (PAPER_DEFAULTS.get(name) or DESIGN_DEFAULTS[name])[0]
                     provenance[name] = "paper_default"
@@ -362,6 +376,16 @@ class TradingSettings(BaseSettings):
                 provenance[name] = "locked"
             data[name] = value
         params = ResolvedParams(**data, provenance=provenance)
+        for name, value in params.model_dump().items():
+            if isinstance(value, Decimal) and not value.is_finite():
+                raise ValueError(f"{name.upper()} must be finite")
+        if (params.expected_hold_hours <= 0 or params.normal_exit_duration_minutes < 0
+                or params.normal_exit_confirm_minutes < 0):
+            raise ValueError("EXPECTED_HOLD_HOURS must be positive; normal exit durations must be nonnegative")
+        if params.min_expected_net_edge_bps < 0:
+            raise ValueError("MIN_EXPECTED_NET_EDGE_BPS cannot be negative; use labelled shadow research instead")
+        if params.run_mode == "live" and not params.entry_slice_gates:
+            raise LiveGateError("ENTRY_SLICE_GATES must remain enabled in live mode")
         for name in ("target_notional_per_leg_usd", "target_leverage", "paper_account_equity_multiple",
                      "watch_interval_seconds", "scan_interval_seconds", "max_hold_hours", "max_entry_hours"):
             if getattr(params, name) <= 0:

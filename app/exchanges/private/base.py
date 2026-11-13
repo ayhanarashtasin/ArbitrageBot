@@ -36,7 +36,7 @@ from app.exchanges._common import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     DEFAULT_KEEPALIVE_EXPIRY_SECONDS,
 )
-from app.exchanges.base import ExchangeError, ExchangeRequestError
+from app.exchanges.base import ExchangeError, ExchangeRequestError, OrderNotFound  # noqa: F401 - re-exported
 
 log = logging.getLogger(__name__)
 D = Decimal
@@ -49,10 +49,6 @@ USER_AGENT = "funding-arbitrage-bot/0.1"
 
 class OrderRejected(ExchangeError):
     """The venue explicitly refused the order: nothing was placed."""
-
-
-class OrderNotFound(ExchangeError):
-    """The venue explicitly says it has no order with this id."""
 
 
 class AuthError(ExchangeError):

@@ -48,6 +48,7 @@ class Runtime:
     private_clients: dict = field(default_factory=dict)  # live mode: signed clients by venue
 
     async def aclose(self) -> None:
+        await self.notifier.aclose()  # send what is queued (bounded), then release the HTTP client
         if self.scanner.earnings is not None:
             await self.scanner.earnings.aclose()
         if self.zd is not None:
@@ -139,7 +140,8 @@ def build_runtime(
         secrets.append(settings.admin_api_token)
     secrets.extend(credential_secrets)  # API keys never appear in an alert
     notifier = Notifier(repo, telegram_enabled=settings.telegram_enabled, bot_token=settings.telegram_bot_token,
-                        chat_id=settings.telegram_chat_id, secrets=secrets)
+                        chat_id=settings.telegram_chat_id, secrets=secrets,
+                        min_severity=settings.telegram_min_severity)
 
     adapters: dict = {}
     lookup = source_for_venue or default_source_lookup(adapters)

@@ -17,9 +17,9 @@ from decimal import Decimal
 from app.core.clock import Clock
 from app.core.trading_config import ResolvedParams
 from app.domain.market import InstrumentMeta, OrderBook, OrderState, OrderStatus, Side
-from app.exchanges.base import ExchangeAdapter, ExchangeError, ExchangeRequestError
+from app.exchanges.base import ExchangeAdapter, ExchangeError, ExchangeRequestError, OrderNotFound
 from app.execution.delta import DeltaState, compute_delta, is_flat, is_unsafe
-from app.strategy.executable import common_lot, equal_quantity, vwap_for_notional
+from app.strategy.executable import common_lot, equal_quantity, vwap_for_notional, vwap_for_quantity
 
 D = Decimal
 EventSink = Callable[[str, dict], None]
@@ -27,6 +27,10 @@ EventSink = Callable[[str, dict], None]
 
 class SliceTooSmall(Exception):
     """The child order would fall below the venue's minimum quantity or notional."""
+
+
+class SliceRefused(ExchangeError):
+    """Not sent: the books read just before submission break a pre-trade limit (neither leg was sent)."""
 
 
 @dataclass
@@ -101,15 +105,32 @@ def round_down(qty: Decimal, step: Decimal) -> Decimal:
     return (qty // step) * step if step > 0 else qty
 
 
+def book_mid(book: OrderBook) -> Decimal:
+    """Mid price; a one-sided book uses its one side. An empty book is a venue data failure, not a crash.
+
+    Audit 2026-11-13 (L4): `(best_bid + best_ask) / 2` raised TypeError on a one-sided book of a thin coin, which put
+    the trade in ERROR instead of treating the venue's data as unavailable.
+    """
+    if book.best_bid and book.best_ask:
+        return (book.best_bid + book.best_ask) / 2
+    side = book.best_bid or book.best_ask
+    if not side:
+        raise ExchangeRequestError(f"{book.venue}: empty order book for {book.symbol}")
+    return side
+
+
 class PairExecutor:
     def __init__(self, trade_id: str, long: Leg, short: Leg, clock: Clock, params: ResolvedParams,
-                 events: EventSink | None = None, heal_seq_start: int = 0):
+                 events: EventSink | None = None, heal_seq_start: int = 0,
+                 entry_permitted: Callable[[], bool] | None = None):
         self.trade_id = trade_id
         self._heal_seq = heal_seq_start  # every healing order gets a fresh id: a reused id would be a no-op
         self.max_delta_usd = D(0)
         self.long, self.short = long, short
         self.clock, self.params = clock, params
         self._emit = events or (lambda kind, data: None)
+        self.pending_orders: dict[str, str] = {}  # includes uncertain repairs, shared with the engine
+        self.entry_permitted = entry_permitted or (lambda: True)
 
     # ---- data ----------------------------------------------------------------------------------
     async def books(self) -> tuple[OrderBook, OrderBook]:
@@ -131,9 +152,7 @@ class PairExecutor:
     async def delta(self) -> DeltaState:
         lq, sq = await asyncio.gather(self.held_quantity(self.long), self.held_quantity(self.short))
         lb, sb = await self.books()
-        lmark = (lb.best_bid + lb.best_ask) / 2
-        smark = (sb.best_bid + sb.best_ask) / 2
-        state = compute_delta(lq, lmark, sq, smark)
+        state = compute_delta(lq, book_mid(lb), sq, book_mid(sb))
         self.max_delta_usd = max(self.max_delta_usd, abs(state.net_usd))
         return state
 
@@ -146,6 +165,23 @@ class PairExecutor:
         for leg, price in ((self.long, prices["long"]), (self.short, prices["short"])):
             if qty <= 0 or qty < leg.meta.min_qty or (leg.meta.min_notional and qty * price < leg.meta.min_notional):
                 raise SliceTooSmall(f"{leg.role}: {qty} at {price} is below the venue minimum")
+
+    def _check_slippage(self, lb: OrderBook, sb: OrderBook, qty: Decimal) -> None:
+        """MAX_ALLOWED_SLIPPAGE_BPS on the very books this slice is sent against, for BOTH legs before either order.
+
+        Audit 2026-11-13 (M8): live entries are MARKET orders, and the limit was only checked on books read earlier in
+        the cycle. Checking both legs here means a refusal never leaves one leg filled and the other not. Exits and
+        repairs are never held back by this (a position must always be closable).
+        """
+        limit = self.params.max_allowed_slippage_bps
+        for role, book, side in (("long", lb, Side.BUY), ("short", sb, Side.SELL)):
+            best = book.best_ask if side is Side.BUY else book.best_bid
+            vwap = vwap_for_quantity(book, side, qty)
+            if vwap is None or not best:
+                raise SliceRefused(f"{role}: the {book.venue} book cannot absorb {qty} right now")
+            slip = ((vwap - best) if side is Side.BUY else (best - vwap)) / best * D(10_000)
+            if slip > limit:
+                raise SliceRefused(f"{role}: expected slippage {slip:.1f} bps on {book.venue} exceeds {limit} bps")
 
     @property
     def dust_usd(self) -> Decimal:
@@ -164,26 +200,73 @@ class PairExecutor:
         """Ask the venue what really happened to `cid`. Returns (order, status)."""
         for _ in range(3):
             try:
-                return await leg.venue.get_order(client_order_id=cid), "OK"
-            except ExchangeRequestError:
-                await self.clock.sleep(0.5)  # could not even ask: try again, then report UNRESOLVED
+                order = await leg.venue.get_order(client_order_id=cid)
+                return order, "OK" if leg.venue.is_order_final(order) else "UNRESOLVED"
+            except OrderNotFound:
+                return None, "NOT_PLACED"
             except ExchangeError:
-                return None, "NOT_PLACED"  # the venue has no such order: confirmed absent
+                await self.clock.sleep(0.5)  # could not even ask: try again, then report UNRESOLVED
         return None, "UNRESOLVED"
+
+    def _pending(self, leg: Leg, cid: str) -> None:
+        self.pending_orders[cid] = leg.role
+        # The engine persists intent BEFORE an order can reach a venue, including repair orders.
+        self._emit("order_pending", {"leg": leg.role, "cid": cid})
+
+    def _resolved(self, cid: str) -> None:
+        self.pending_orders.pop(cid, None)
+        self._emit("order_resolved", {"cid": cid})
+
+    async def resolve_pending(self, role: str | None = None, *, cancel_open: bool = False) -> bool:
+        """Only explicit absence or a final, fully accounted order resolves uncertainty."""
+        ok = True
+        for cid, pending_role in list(self.pending_orders.items()):
+            if role is not None and pending_role != role:
+                continue
+            leg = self._leg(pending_role)
+            try:
+                order = await leg.venue.get_order(client_order_id=cid)
+                if cancel_open and order.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.UNKNOWN):
+                    await leg.venue.cancel_order(leg.meta.symbol, client_order_id=cid)
+                    order = await leg.venue.get_order(client_order_id=cid)
+                if not leg.venue.is_order_final(order):
+                    ok = False
+                    continue
+            except OrderNotFound:
+                pass
+            except ExchangeError:
+                ok = False
+                continue
+            self._resolved(cid)
+        return ok
 
     async def _submit(self, leg: Leg, side: Side, qty: Decimal, cid: str, reduce_only: bool) -> Submission:
         submitted_at = self.clock.now()
         if qty <= 0:
             return Submission(leg.role, cid, qty, side, submitted_at, None, "SKIPPED")
+        if not reduce_only and not self.entry_permitted():
+            return Submission(leg.role, cid, qty, side, submitted_at, None, "SKIPPED", "entries paused")
+        if cid in self.pending_orders:
+            order, status = await self._query_final(leg, cid)
+            if status != "UNRESOLVED":
+                self._resolved(cid)
+            return Submission(leg.role, cid, qty, side, submitted_at, order, status)
+        self._pending(leg, cid)
         try:
             order = await leg.venue.place_order(leg.meta.symbol, side, qty, client_order_id=cid,
                                                 reduce_only=reduce_only)
-            return Submission(leg.role, cid, qty, side, submitted_at, order, "OK")
+            status = "OK" if leg.venue.is_order_final(order) else "UNRESOLVED"
         except ExchangeRequestError as exc:  # timeout or transport failure: outcome unknown
             order, status = await self._query_final(leg, cid)
+            if status != "UNRESOLVED":
+                self._resolved(cid)
             return Submission(leg.role, cid, qty, side, submitted_at, order, status, str(exc))
         except ExchangeError as exc:  # explicit rejection
+            self._resolved(cid)
             return Submission(leg.role, cid, qty, side, submitted_at, None, "REJECTED", str(exc))
+        if status != "UNRESOLVED":
+            self._resolved(cid)
+        return Submission(leg.role, cid, qty, side, submitted_at, order, status)
 
     def _size(self, leg: Leg, notional: Decimal, price: Decimal) -> Decimal:
         qty = round_down(notional / price, leg.meta.qty_step)
@@ -223,6 +306,7 @@ class PairExecutor:
             cap = min(cap, round_down(min(lv.filled_quantity, sv.filled_quantity), self.lot))
         qty = equal_quantity(notional, lp, sp, self.lot) if quantity is None else min(quantity, cap)
         self._check_min(qty, {"long": lp, "short": sp})
+        self._check_slippage(lb, sb, qty)
         lq = sq = qty
         return await self._pair(
             index, "entry",
@@ -254,6 +338,29 @@ class PairExecutor:
                                 {"long_price": self._price(lb, Side.SELL), "short_price": self._price(sb, Side.BUY)})
 
     # ---- imbalance repair ----------------------------------------------------------------------
+    async def emergency_exit_slice(self, index: int, slices_left: int, attempt: int = 1) -> SliceResult:
+        """Independently reduce readable legs; never guess a missing position or an uncertain order.
+
+        A market close needs a confirmed position, not the other venue's book. An uncertain order
+        must resolve/cancel before that leg sends another close; the other leg remains manageable.
+        """
+        async def close(leg):
+            cid = client_order_id(self.trade_id, index, leg.role, attempt, "x")
+            now = self.clock.now()
+            try:
+                if not await self.resolve_pending(leg.role, cancel_open=True):
+                    return Submission(leg.role, cid, D(0), leg.exit_side, now, None, "UNAVAILABLE",
+                                      "previous order outcome unknown")
+                held = await self.held_quantity(leg)
+                qty = held if slices_left <= 1 else min(held, max(self.lot, round_down(held / slices_left, self.lot)))
+                return await self._submit(leg, leg.exit_side, qty, cid, True)
+            except ExchangeError as exc:
+                return Submission(leg.role, cid, D(0), leg.exit_side, now, None, "UNAVAILABLE", str(exc))
+
+        long, short = await asyncio.gather(close(self.long), close(self.short))
+        return SliceResult(index, "exit", long, short,
+                           abs((long.submitted_at - short.submitted_at).total_seconds()) * 1000)
+
     async def heal(self, mode: str, deadline: datetime, start_attempt: int = 0) -> HealResult:
         """Bring delta back inside the limits.
 
@@ -264,6 +371,8 @@ class PairExecutor:
         steps = 0
         while True:
             state = await self.delta()
+            if self.pending_orders:
+                return HealResult(False, steps, False, state)
             if not self.unsafe(state):
                 return HealResult(True, steps, False, state)
             if self.clock.now() >= deadline:
@@ -273,14 +382,20 @@ class PairExecutor:
                 await self._correct_lagging(state)
             else:
                 await self._reduce_heavy(state)
+            if self.pending_orders:
+                return HealResult(False, steps, False, state)
             await self.clock.sleep(1)
 
         for _ in range(3):  # deadline passed: flatten the excess
             state = await self.delta()
+            if self.pending_orders:
+                return HealResult(False, steps, False, state)
             if not self.unsafe(state):
                 break
             steps += 1
             await self._reduce_heavy(state)
+            if self.pending_orders:
+                return HealResult(False, steps, False, state)
             await self.clock.sleep(1)
         state = await self.delta()
         self._emit("heal_flatten", {"healed": not self.unsafe(state), "net_usd": str(state.net_usd)})

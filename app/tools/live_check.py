@@ -25,7 +25,7 @@ async def main() -> int:
         print(f"No credentials (not traded live): {', '.join(missing)}\n")
     ready = []
     results = await asyncio.gather(*(c.readiness() for c in clients.values()), return_exceptions=True)
-    for (name, client), result in zip(clients.items(), results):
+    for (name, client), result in zip(clients.items(), results, strict=True):
         if isinstance(result, BaseException):
             print(f"[FAIL] {name}: {type(result).__name__}: {result}\n")
             continue

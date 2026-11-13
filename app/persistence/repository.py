@@ -4,6 +4,7 @@ Every state transition of a trade is validated against the state machine (sectio
 audit log in the same transaction, so history can always be reconstructed (section 43).
 """
 
+import asyncio
 import functools
 import json
 import logging
@@ -29,10 +30,16 @@ log = logging.getLogger(__name__)
 # Connection-level failures only. Integrity errors are bugs and must never be swallowed.
 DB_OUTAGE_ERRORS = (OperationalError, InterfaceError, PoolTimeoutError)
 SQLITE_BUSY_TIMEOUT_SECONDS = 30
-# Retention. A summary batch is about 2 MB an hour; nothing in the app reads one back, and the week-later assessment
-# of a pick needs 7 days + 1 h. Equity snapshots are ~25,000 rows a day; the dashboard shows a trade's latest 400.
-SUMMARY_BATCH_KEEP_DAYS = 10
+# Retention. A summary batch is about 2.3 MB an hour; nothing in the app reads one back, and the week-later
+# assessment of a pick needs 7 days + 1 h, so 8 days keeps that window with a margin (10 days held ~0.5 GB).
+# Equity snapshots are ~25,000 rows a day; the dashboard shows a trade's latest 400.
+SUMMARY_BATCH_KEEP_DAYS = 8
 EQUITY_SNAPSHOT_KEEP_DAYS = 30
+# One-time conversion of selections saved before selection_scores existed (see models.SelectionScore): their scores
+# move to that table and their evidence to the compact form. Until it is done no saved pick is treated as due, so an
+# already-scored pick can never be scored a second time.
+SELECTIONS_MIGRATION_KEY = "migration:selections_v2"
+SELECTION_FORWARD_KEY = "selection_forward"
 
 
 def _sqlite_wal(dbapi_connection, _record) -> None:
@@ -62,6 +69,11 @@ def _json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
+def selection_key(row: dict) -> str:
+    """One pick of a selection: asset, long venue and short venue."""
+    return f"{row.get('asset')}|{row.get('long')}|{row.get('short')}"
+
+
 class Repository:
     def __init__(self, url: str, clock: Clock):
         if url.startswith("sqlite:///") and ":memory:" not in url:
@@ -76,6 +88,8 @@ class Repository:
             # died on "database is locked" while the file was being read by another program).
             kwargs = {"connect_args": {"timeout": SQLITE_BUSY_TIMEOUT_SECONDS}}
         self.engine = create_engine(url, **kwargs)
+        # An in-memory SQLite database has ONE shared connection: its work must stay on the calling thread.
+        self._inline = url in ("sqlite://", "sqlite:///:memory:")
         if file_sqlite:
             event.listen(self.engine, "connect", _sqlite_wal)
         m.Base.metadata.create_all(self.engine)
@@ -92,6 +106,20 @@ class Repository:
         self._backlog: list[tuple] = []
         self._flushing = False
         self._kv_cache: dict[str, dict] = {}
+        with self.session() as s:  # a database without saved picks has nothing to convert
+            if s.get(m.KeyValue, SELECTIONS_MIGRATION_KEY) is None and s.scalar(select(m.Selection.id).limit(1)) is None:
+                s.add(m.KeyValue(key=SELECTIONS_MIGRATION_KEY, value={"status": "done", "end_id": 0},
+                                 updated_at=clock.now()))
+
+    async def offload(self, fn, *args, **kwargs):
+        """Run slow database work (large JSON rows, scans) in a worker thread so the event loop keeps managing trades.
+
+        Audit 2026-11-13 (C1): synchronous database work in the sweep stopped every trade loop, the API and the kill
+        switch for minutes. An in-memory database (tests) shares one connection, so its work stays inline.
+        """
+        if self._inline:
+            return fn(*args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
 
     @contextmanager
     def session(self) -> Iterator[Session]:
@@ -231,6 +259,14 @@ class Repository:
         with self.session() as s:
             return list(s.scalars(select(m.Trade).order_by(m.Trade.opened_at)).all())
 
+    def trades_for_assets(self, assets) -> list[m.Trade]:
+        """Trades of the given coins, oldest first (the selection view needs a handful, not every trade)."""
+        assets = list(assets)
+        if not assets:
+            return []
+        with self.session() as s:
+            return list(s.scalars(select(m.Trade).where(m.Trade.asset.in_(assets)).order_by(m.Trade.opened_at)))
+
     # ---- legs, slices, orders, fills -----------------------------------------------------------
     def upsert_leg(self, trade_id: str, role: str, venue: str, symbol: str, **totals) -> None:
         with self.session() as s:
@@ -260,19 +296,23 @@ class Repository:
                 m.TwapSlice.trade_id == trade_id, m.TwapSlice.phase == phase).order_by(m.TwapSlice.slice_index)))
 
     def upsert_order(self, trade_id: str, leg: str, order, reduce_only: bool) -> None:
-        """`order` is an OrderState from an adapter."""
+        """`order` is an OrderState from an adapter.
+
+        `updated_at` moves only when something about the order changed. Audit 2026-11-13 (M1): after every restart the
+        first sync rewrote every unchanged order with the restart time, so the dashboard showed fills hours late.
+        """
         with self.session() as s:
             row = s.get(m.Order, order.client_order_id)
             values = dict(trade_id=trade_id, venue=order.venue, symbol=order.symbol, leg=leg,
                           side=order.side.value, requested_quantity=order.requested_quantity,
                           filled_quantity=order.filled_quantity, average_fill_price=order.average_fill_price,
-                          fee_usd=order.fee_paid_usd, status=order.status.value, reduce_only=reduce_only,
-                          updated_at=self.clock.now())
+                          fee_usd=order.fee_paid_usd, status=order.status.value, reduce_only=reduce_only)
             if row is None:
-                s.add(m.Order(client_order_id=order.client_order_id, **values))
-            else:
+                s.add(m.Order(client_order_id=order.client_order_id, updated_at=self.clock.now(), **values))
+            elif any(getattr(row, k) != v for k, v in values.items()):
                 for k, v in values.items():
                     setattr(row, k, v)
+                row.updated_at = self.clock.now()
 
     def add_fill(self, trade_id: str, cid: str, quantity: Decimal, price: Decimal, fee: Decimal,
                  reference_price: Decimal | None, when: datetime) -> None:
@@ -286,6 +326,21 @@ class Repository:
     def orders_for(self, trade_id: str) -> list[m.Order]:
         with self.session() as s:
             return list(s.scalars(select(m.Order).where(m.Order.trade_id == trade_id)))
+
+    def upsert_fill_total(self, trade_id: str, cid: str, quantity: Decimal, price: Decimal, fee: Decimal,
+                          reference_price: Decimal | None, when: datetime) -> None:
+        """One cumulative execution aggregate per order; later partial fills replace, never double count."""
+        with self.session() as s:
+            rows = list(s.scalars(select(m.Fill).where(m.Fill.client_order_id == cid).order_by(m.Fill.id)))
+            if len(rows) > 1:
+                raise ValueError(f"multiple execution aggregates for {cid}; reconcile the ledger before updating")
+            if not rows:
+                s.add(m.Fill(client_order_id=cid, trade_id=trade_id, quantity=quantity, price=price,
+                             fee_usd=fee, reference_price=reference_price, filled_at=when))
+            else:
+                row = rows[0]
+                row.quantity, row.price, row.fee_usd = quantity, price, fee
+                row.reference_price, row.filled_at = reference_price, when
 
     def order_exists(self, client_order_id: str) -> bool:
         with self.session() as s:
@@ -309,6 +364,65 @@ class Repository:
     def funding_payments(self, trade_id: str) -> list[m.FundingPayment]:
         with self.session() as s:
             return list(s.scalars(select(m.FundingPayment).where(m.FundingPayment.trade_id == trade_id)))
+
+    def add_live_funding(self, trade_id: str, role: str, venue: str, symbol: str,
+                         when: datetime, amount: Decimal, reference: str, existing_payment_id: int | None = None) -> None:
+        """Transaction-id deduplication and any post-close P&L correction are one transaction."""
+        with self.session() as s:
+            trade = s.get(m.Trade, trade_id)
+            ctx = dict(trade.context or {})
+            refs = {k: list(v) for k, v in ctx.get("live_funding_refs", {}).items()}
+            if reference in refs.get(role, []):
+                return
+            refs.setdefault(role, []).append(reference)
+            ctx["live_funding_refs"] = refs
+            payment_ids = {k: dict(v) for k, v in ctx.get("live_funding_payment_ids", {}).items()}
+            if existing_payment_id is not None:
+                old = s.get(m.FundingPayment, existing_payment_id)
+                if (old is None or old.trade_id != trade_id or old.venue != venue
+                        or m.as_utc(old.timestamp) != when or old.actual_payment != amount):
+                    raise ValueError("legacy funding reference does not match the saved payment")
+                payment_ids.setdefault(role, {})[reference] = old.id
+                ctx["live_funding_payment_ids"] = payment_ids
+                trade.context = ctx
+                return  # adopt an old timestamp-only payment, do not book it a second time
+            payment = m.FundingPayment(trade_id=trade_id, venue=venue, symbol=symbol, timestamp=when,
+                                       rate=Decimal(0), notional=Decimal(0), expected_payment=amount,
+                                       actual_payment=amount, difference=Decimal(0))
+            s.add(payment)
+            s.flush()
+            payment_ids.setdefault(role, {})[reference] = payment.id
+            ctx["live_funding_payment_ids"] = payment_ids
+            trade.context = ctx
+            if trade.state == "CLOSED":
+                pnl = dict(trade.pnl)
+                for key, delta in (("funding_pnl", amount), ("total_realized_pnl", amount),
+                                   ("funding_received", max(amount, Decimal(0))),
+                                   ("funding_paid", max(-amount, Decimal(0)))):
+                    pnl[key] = str(Decimal(pnl.get(key, "0")) + delta)
+                trade.pnl = pnl
+                s.add(m.AuditLog(trade_id=trade_id, kind="late_funding_reconciled",
+                                data={"leg": role, "reference": reference, "amount": str(amount)},
+                                recorded_at=self.clock.now()))
+
+    def pending_funding_reconciliations(self, run_mode: str) -> list[m.Trade]:
+        with self.session() as s:
+            return list(s.scalars(select(m.Trade).where(m.Trade.state == "CLOSED", m.Trade.run_mode == run_mode,
+                m.Trade.context["funding_reconciliation"]["status"].as_string() == "pending")))
+
+    def close_trade(self, trade_id: str, pnl: dict, reason: str | None, max_delta: Decimal,
+                    context_updates: dict) -> None:
+        """A crash cannot leave a CLOSED trade without its final ledger or settlement work."""
+        with self.session() as s:
+            trade = s.get(m.Trade, trade_id)
+            previous = TradeState(trade.state)
+            if previous is not TradeState.CLOSED:
+                check_transition(previous, TradeState.CLOSED)
+                s.add(m.AuditLog(trade_id=trade_id, kind="state_transition", recorded_at=self.clock.now(),
+                                data={"from": previous.value, "to": "CLOSED", "reason": reason or "closed"}))
+            trade.state, trade.closed_at = "CLOSED", self.clock.now()
+            trade.pnl, trade.exit_reason, trade.max_delta_imbalance_usd = _json_safe(pnl), reason, max_delta
+            trade.context = {**(trade.context or {}), **_json_safe(context_updates)}
 
     def funding_observations(self, trade_id: str) -> list[m.ZeroDeltaObservation]:
         """Discovery history frozen when this trade was admitted."""
@@ -405,10 +519,20 @@ class Repository:
                       .where(m.EquitySnapshot.recorded_at < now - timedelta(days=keep_snapshot_days)))
 
     def latest_selection(self) -> dict:
-        """The most recent saved selection, rebuilt from the database (empty dict if none)."""
+        """The most recent saved selection, rebuilt from the database (empty dict if none).
+
+        Forward-trial statuses live in their own small record (see set_selection_forward) and are laid over it.
+        """
         saved = self.get_kv("last_selection")
         if saved:
-            return {**saved, "from_database": True}
+            out = {**saved, "from_database": True}
+            forward = self.get_kv(SELECTION_FORWARD_KEY) or {}
+            if forward.get("at") == out.get("at"):
+                for kind in ("overall", "tradable"):
+                    out[kind] = [{**row, "forward": forward["rows"][key]}
+                                 if (key := selection_key(row)) in forward.get("rows", {}) else row
+                                 for row in out.get(kind, [])]
+            return out
         with self.session() as s:
             last = s.scalar(select(func.max(m.Selection.run_at)))
             if last is None:
@@ -421,28 +545,165 @@ class Repository:
         out["count"] = max(len(out["overall"]), len(out["tradable"]))
         return out
 
+    def set_selection_forward(self, selection_at: str | None, rows: dict[str, dict]) -> None:
+        """The forward-trial status of each pick of the current selection: a few hundred bytes.
+
+        Audit 2026-11-13 (M3): every status change rewrote the whole 1.78 MB selection, once a minute per waiting pick.
+        """
+        self.set_kv(SELECTION_FORWARD_KEY, {"at": selection_at, "rows": rows})
+
+    def selections_migrated(self) -> bool:
+        return (self.get_kv(SELECTIONS_MIGRATION_KEY) or {}).get("status") == "done"
+
     def due_selections(self, limit: int = 200) -> list[m.Selection]:
+        """Saved picks whose week-later window has passed and that have no assessment yet.
+
+        An indexed join on selection_scores: no selection JSON is parsed to find them (audit 2026-11-13, C1: the
+        JSON_EXTRACT scan this replaced froze the event loop for minutes every sweep). Nothing is due until the
+        one-time migration of older picks has finished, so a pick scored before it can never be scored twice.
+        """
+        if not self.selections_migrated():
+            return []
         cutoff = self.clock.now() - timedelta(days=7, hours=1)
         with self.session() as s:
-            # SQL JSON indexing works on both SQLite and PostgreSQL; old rows without frozen pairs cannot be scored.
-            q = select(m.Selection).where(m.Selection.run_at <= cutoff,
-                m.Selection.detail["pair"].as_string().is_not(None),
-                m.Selection.detail["forward_score"].as_string().is_(None)).order_by(m.Selection.id).limit(limit)
+            q = (select(m.Selection)
+                 .outerjoin(m.SelectionScore, m.SelectionScore.selection_id == m.Selection.id)
+                 .where(m.Selection.run_at <= cutoff, m.SelectionScore.selection_id.is_(None))
+                 .order_by(m.Selection.id).limit(limit))
             return list(s.scalars(q))
 
     def score_selection(self, selection_id: int, result: dict) -> None:
+        """Record a pick's assessment once; the large frozen selection row is never rewritten."""
         with self.session() as s:
-            row = s.get(m.Selection, selection_id)
-            row.detail = {**row.detail, "forward_score": _json_safe(result)}
+            row = s.get(m.SelectionScore, selection_id)
+            status = str(result.get("status") or "scored")[:16]
+            if row is None:
+                s.add(m.SelectionScore(selection_id=selection_id, status=status, scored_at=self.clock.now(),
+                                       result=_json_safe(result)))
+            else:
+                row.status, row.scored_at, row.result = status, self.clock.now(), _json_safe(result)
 
     def selection_track_record(self, limit: int = 60) -> list[dict]:
+        """Assessed picks, newest first. `kind` is the pick's list (overall | tradable); `score_kind` is the kind of
+        assessment. Audit 2026-11-13: the assessment's own "kind" used to overwrite the pick's, so the dashboard's
+        tradable track record never showed a scored pick."""
         with self.session() as s:
-            rows = s.scalars(select(m.Selection).where(
-                m.Selection.detail["forward_score"].as_string().is_not(None))
+            rows = s.execute(
+                select(m.Selection.id, m.Selection.run_at, m.Selection.kind, m.Selection.asset, m.Selection.long_venue,
+                       m.Selection.short_venue, m.Selection.score_apr, m.SelectionScore.result)
+                .join(m.SelectionScore, m.SelectionScore.selection_id == m.Selection.id)
                 .order_by(m.Selection.id.desc()).limit(limit)).all()
-            return [{"id": r.id, "picked_at": _iso_utc(r.run_at), "kind": r.kind, "asset": r.asset,
-                     "long": r.long_venue, "short": r.short_venue, "score_apr": float(r.score_apr),
-                     **r.detail["forward_score"]} for r in rows]
+        out = []
+        for sid, run_at, kind, asset, long_venue, short_venue, score_apr, result in rows:
+            result = dict(result or {})
+            score_kind = result.pop("kind", None)
+            out.append({**result, "id": sid, "picked_at": _iso_utc(run_at), "kind": kind, "score_kind": score_kind,
+                        "asset": asset, "long": long_venue, "short": short_venue, "score_apr": float(score_apr)})
+        return out
+
+    def migrate_selections_step(self, max_rows: int = 10) -> bool:
+        """Convert the next few saved picks made before selection_scores existed. True when everything is done.
+
+        Each pick's assessment (if any) is copied to selection_scores and its evidence is rewritten in the lossless
+        compact form. Picks saved before frozen pairs existed can never be assessed and are recorded as unavailable.
+        Small batches keep every write transaction short while the bot runs; progress survives a restart.
+        """
+        from app.persistence.evidence import compact, expand, sample_counts
+        with self.session() as s:
+            kv = s.get(m.KeyValue, SELECTIONS_MIGRATION_KEY)
+            state = dict(kv.value) if kv is not None else {}
+            if state.get("status") == "done":
+                return True
+            if "end_id" not in state:
+                state = {"status": "running", "end_id": s.scalar(select(func.max(m.Selection.id))) or 0,
+                         "next_id": 1, "compacted": 0, "scores": 0, "started_at": self.clock.now().isoformat()}
+            rows = list(s.scalars(select(m.Selection)
+                                  .where(m.Selection.id >= state["next_id"], m.Selection.id <= state["end_id"])
+                                  .order_by(m.Selection.id).limit(max_rows)))
+            scored = {sid for sid in s.scalars(select(m.SelectionScore.selection_id).where(
+                m.SelectionScore.selection_id.in_([r.id for r in rows])))} if rows else set()
+            for row in rows:
+                detail = dict(row.detail or {})
+                score = detail.get("forward_score")
+                if row.id not in scored and (score is not None or not detail.get("pair")):
+                    if score is None:
+                        score = {"status": "unavailable", "reason": "saved before frozen pairs were recorded"}
+                    try:
+                        at = datetime.fromisoformat(str(score["scored_at"]))
+                    except (KeyError, ValueError):
+                        at = self.clock.now()
+                    s.add(m.SelectionScore(selection_id=row.id, status=str(score.get("status") or "scored")[:16],
+                                           scored_at=at, result=score))
+                    state["scores"] += 1
+                evidence = detail.get("funding_evidence")
+                if "funding_evidence_format" not in detail and evidence:
+                    packed = compact(evidence)
+                    if packed is not None:
+                        # The same pick saved in both lists of one sweep carries identical evidence: verified equal,
+                        # the second copy becomes a pointer to the first (still lossless).
+                        twin = s.scalar(select(m.Selection).where(
+                            m.Selection.id < row.id, m.Selection.run_at == row.run_at, m.Selection.asset == row.asset,
+                            m.Selection.long_venue == row.long_venue, m.Selection.short_venue == row.short_venue,
+                        ).order_by(m.Selection.id).limit(1))
+                        twin_detail = (twin.detail or {}) if twin is not None else {}
+                        if twin is not None and twin_detail.get("funding_evidence") and expand(twin_detail) == evidence:
+                            row.detail = {**{k: v for k, v in detail.items() if k != "funding_evidence"},
+                                          "funding_evidence_in": f"selection {twin.id}",
+                                          "evidence_samples": sample_counts(detail)}
+                            state["deduplicated"] = state.get("deduplicated", 0) + 1
+                        else:
+                            row.detail = {**detail, **packed, "evidence_samples": sample_counts(detail)}
+                            state["compacted"] += 1
+            state["next_id"] = (rows[-1].id + 1) if rows else state["end_id"] + 1
+            if state["next_id"] > state["end_id"]:
+                state.update(status="done", finished_at=self.clock.now().isoformat())
+            if kv is None:
+                s.add(m.KeyValue(key=SELECTIONS_MIGRATION_KEY, value=state, updated_at=self.clock.now()))
+            else:
+                kv.value, kv.updated_at = state, self.clock.now()
+        self._kv_cache[SELECTIONS_MIGRATION_KEY] = state
+        return state["status"] == "done"
+
+    # ---- light reads: the dashboard and the entry guards run them every few seconds ---------------
+    def state_transitions_by_trade(self) -> dict[str, list[tuple[str, datetime]]]:
+        """trade id -> [(state entered, when)], oldest first: one query instead of one per trade."""
+        out: dict[str, list[tuple[str, datetime]]] = {}
+        with self.session() as s:
+            for trade_id, data, at in s.execute(
+                    select(m.AuditLog.trade_id, m.AuditLog.data, m.AuditLog.recorded_at)
+                    .where(m.AuditLog.kind == "state_transition").order_by(m.AuditLog.id)):
+                if trade_id is not None:
+                    out.setdefault(trade_id, []).append(((data or {}).get("to"), at))
+        return out
+
+    def entry_notional_by_trade(self) -> dict[str, Decimal]:
+        """trade id -> the larger leg's filled entry notional (USD), from its non-reduce-only orders."""
+        legs: dict[tuple[str, str], Decimal] = {}
+        with self.session() as s:
+            for trade_id, leg, qty, price in s.execute(
+                    select(m.Order.trade_id, m.Order.leg, m.Order.filled_quantity, m.Order.average_fill_price)
+                    .where(m.Order.reduce_only.is_(False))):
+                if qty and price:
+                    legs[(trade_id, leg)] = legs.get((trade_id, leg), Decimal(0)) + qty * price
+        out: dict[str, Decimal] = {}
+        for (trade_id, _), notional in legs.items():
+            out[trade_id] = max(out.get(trade_id, Decimal(0)), notional)
+        return out
+
+    def fills_for(self, trade_id: str) -> list[m.Fill]:
+        with self.session() as s:
+            return list(s.scalars(select(m.Fill).where(m.Fill.trade_id == trade_id).order_by(m.Fill.id)))
+
+    def closed_trade_outcomes(self, run_mode: str) -> list[dict]:
+        """Closed trades as the entry guards need them, without loading each trade's ~14 KB context."""
+        with self.session() as s:
+            rows = s.execute(
+                select(m.Trade.id, m.Trade.asset, m.Trade.run_mode, m.Trade.state, m.Trade.closed_at,
+                       m.Trade.context["shadow"].as_boolean(), m.Trade.pnl["total_realized_pnl"].as_string())
+                .where(m.Trade.state == "CLOSED", m.Trade.run_mode == run_mode)).all()
+        return [{"id": tid, "asset": asset, "run_mode": mode, "state": state, "closed_at": closed,
+                 "shadow": bool(shadow), "total_realized_pnl": total}
+                for tid, asset, mode, state, closed, shadow, total in rows]
 
     def all_funding_payments(self) -> list[m.FundingPayment]:
         with self.session() as s:
@@ -530,8 +791,8 @@ def _get_kv(self: Repository, key: str) -> dict | None:
 Repository.set_kv = _resilient(_set_kv)  # type: ignore[method-assign]
 Repository.get_kv = _get_kv  # type: ignore[method-assign]
 for _name in ("record", "record_many", "save_summary_batch", "audit", "add_decision", "mark_alert_delivered", "add_risk_event", "add_provider_event", "update_trade",
-              "merge_context", "upsert_leg", "record_slice", "upsert_order", "add_fill", "add_equity_snapshot",
-              "add_position_snapshot", "add_funding_payment", "save_paper_account", "release_lease", "set_state"):
+              "merge_context", "upsert_leg", "record_slice", "upsert_order", "add_fill", "upsert_fill_total", "add_equity_snapshot",
+              "add_position_snapshot", "add_funding_payment", "add_live_funding", "close_trade", "save_paper_account", "release_lease", "set_state"):
     setattr(Repository, _name, _resilient(getattr(Repository, _name)))
 Repository.add_alert = _resilient(Repository.add_alert, default=-1)  # type: ignore[method-assign]
 Repository.acquire_lease = _resilient(Repository.acquire_lease, default=True, buffer=False)  # type: ignore[method-assign]

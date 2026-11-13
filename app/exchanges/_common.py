@@ -44,6 +44,19 @@ DEFAULT_KEEPALIVE_EXPIRY_SECONDS = 60.0
 MAX_RETRIES_CAP = 2  # hard upper bound; a larger max_retries is a programming error
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_BACKOFF_SECONDS = 0.5  # doubles per retry: 0.5s, 1.0s
+# Venue cool-down (audit 2026-11-13, H5). Rate limits were never retried, but the NEXT call (another trade cycle, the
+# scanner, the watch loop) went out seconds later regardless: Binance asked for 32 s and got requests within 5 s, and
+# Bybit's WAF block (HTTP 403) was polled every 5 s for 4.5 minutes. Repeated 429s are how an IP ban (418) is earned.
+# After one of these answers every request to that venue fails fast, without touching the network, until the pause
+# is over. One adapter instance per venue is shared by the engine, the scanner and the watch loop.
+COOLDOWN_RATE_LIMIT_SECONDS = 30.0  # HTTP 429 or a venue's rate-limit code, when the venue names no wait
+COOLDOWN_BAN_SECONDS = 300.0  # HTTP 418 (IP ban) without Retry-After
+COOLDOWN_REFUSED_SECONDS = 60.0  # HTTP 403/451: WAF or IP throttling; doubles while it repeats
+COOLDOWN_MAX_SECONDS = 600.0
+
+
+class VenueCoolingDown(ExchangeRequestError):
+    """The venue asked us to slow down recently: the request was not sent."""
 DEFAULT_INSTRUMENT_TTL_SECONDS = 600.0  # list_instruments() cache: 10 minutes
 USER_AGENT = "funding-arbitrage-bot/0.1 (public market data)"
 
@@ -179,6 +192,7 @@ class PublicHttp:
         max_retries: int = DEFAULT_MAX_RETRIES,
         backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         if not 0 <= max_retries <= MAX_RETRIES_CAP:
             raise ValueError(f"max_retries must be between 0 and {MAX_RETRIES_CAP}")
@@ -186,6 +200,10 @@ class PublicHttp:
         self._max_retries = max_retries
         self._backoff = backoff_seconds
         self._sleep = sleep
+        self._monotonic = monotonic
+        self._cooldown_until = 0.0
+        self._cooldown_reason = ""
+        self._refusals = 0  # 403/451 answers in a row (reset by any success): the refusal pause doubles
         self._counts = Counter()
         self._errors = Counter()
         self._statuses = Counter()
@@ -210,11 +228,34 @@ class PublicHttp:
         """POST a JSON body. Used for read-only queries (Hyperliquid /info) - never for orders."""
         return await self._request("POST", path, json_body=body)
 
+    def trip(self, seconds: float, reason: str) -> None:
+        """Hold every request to this venue for `seconds` (the venue asked us to slow down)."""
+        seconds = max(1.0, min(float(seconds), COOLDOWN_MAX_SECONDS))
+        until = self._monotonic() + seconds
+        self._counts["cooldowns"] += 1
+        if until > self._cooldown_until:
+            self._cooldown_until, self._cooldown_reason = until, reason
+            log.warning("%s: pausing all requests for %.0f s after %s", self._venue, seconds, reason)
+
+    def cooldown_left(self) -> float:
+        return max(0.0, self._cooldown_until - self._monotonic())
+
+    def _check_cooldown(self, method: str, path: str) -> None:
+        left = self.cooldown_left()
+        if left > 0:
+            self._counts["held_by_cooldown"] += 1
+            raise VenueCoolingDown(f"{self._venue}: paused for another {left:.0f}s after {self._cooldown_reason}; "
+                                   f"{method} {path} not sent")
+
     async def _request(self, method: str, path: str, *, params=None, json_body=None) -> Any:
         started = time.monotonic()
         self._counts["requests"] += 1
         try:
+            self._check_cooldown(method, path)
             return await self._read(method, path, params=params, json_body=json_body)
+        except VenueCoolingDown:
+            self._counts["failed_requests"] += 1
+            raise  # expected while paused: logged once, when the pause began
         except ExchangeRequestError as exc:
             self._counts["failed_requests"] += 1
             log.warning("%s: %s %s request failed after %.0fms: %s", self._venue, method, path,
@@ -228,7 +269,8 @@ class PublicHttp:
         """Bounded counters for this process; no URLs, symbols, credentials or response bodies."""
         return {**dict(self._counts), "errors": dict(self._errors), "http_statuses": dict(self._statuses),
                 "last_request_ms": round(self._last_request_ms, 1),
-                "total_request_ms": round(self._total_request_ms, 1)}
+                "total_request_ms": round(self._total_request_ms, 1),
+                "cooldown_left_s": round(self.cooldown_left(), 1)}
 
     async def _read(self, method: str, path: str, *, params=None, json_body=None) -> Any:
         venue = self._venue
@@ -263,11 +305,15 @@ class PublicHttp:
                     retry_after = resp.headers.get("Retry-After", "")
                     hint = f"; venue asks to wait {retry_after}s" if retry_after.isdigit() else ""
                     kind = "IP banned for repeated rate-limit violations" if status == 418 else "rate limit exceeded"
+                    default = COOLDOWN_BAN_SECONDS if status == 418 else COOLDOWN_RATE_LIMIT_SECONDS
+                    self.trip(float(retry_after) if retry_after.isdigit() else default, f"HTTP {status}")
                     raise ExchangeRequestError(
                         f"{venue}: {kind} (HTTP {status}) on {method} {path}{hint}; not retried"
                     )
                 if status in (403, 451):
                     detail = _error_detail(resp)
+                    self._refusals += 1
+                    self.trip(COOLDOWN_REFUSED_SECONDS * 2 ** min(self._refusals - 1, 4), f"HTTP {status}")
                     raise ExchangeRequestError(
                         f"{venue}: access refused (HTTP {status}: WAF, IP rate limit or region block) "
                         f"on {method} {path}{'; ' + detail if detail else ''}; not retried"
@@ -289,6 +335,7 @@ class PublicHttp:
                     if attempt:
                         self._counts["recovered_requests"] += 1
                         log.info("%s: %s %s recovered on attempt %d/%d", venue, method, path, attempt + 1, attempts)
+                    self._refusals = 0
                     return result
             delay = self._backoff * (2**attempt)
             self._counts["retries"] += 1
@@ -357,7 +404,7 @@ class PublicMarketDataAdapter(ExchangeAdapter):
         self._now = now
         self._http = PublicHttp(
             self.name, base_url, transport=transport, timeout=timeout, max_retries=max_retries,
-            backoff_seconds=backoff_seconds, sleep=sleep,
+            backoff_seconds=backoff_seconds, sleep=sleep, monotonic=clock,
         )
         self._instruments = InstrumentCache(self._load_instruments, instrument_ttl_seconds, clock)
         self._candle_cache: dict[tuple, tuple[int, list]] = {}

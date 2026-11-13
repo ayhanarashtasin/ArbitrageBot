@@ -27,7 +27,7 @@ from app.domain.market import (
     Side,
     Ticker,
 )
-from app.exchanges.base import ExchangeAdapter, ExchangeError, ExchangeRequestError
+from app.exchanges.base import ExchangeAdapter, ExchangeError, ExchangeRequestError, OrderNotFound
 
 D = Decimal
 MAINTENANCE_MARGIN_RATE = D("0.005")  # paper assumption used for the simulated liquidation price
@@ -100,6 +100,7 @@ class PaperVenue(ExchangeAdapter):
         self.model = FillModel()
         self.connected = True  # tests flip this to simulate a disconnect
         self._marks: dict[str, Decimal] = {}
+        self.entry_permitted = lambda: True
 
     # ---- market data: delegated to the real source ---------------------------------------------
     def _need_connection(self):
@@ -251,8 +252,12 @@ class PaperVenue(ExchangeAdapter):
         if key is None:
             key = next((k for k, o in self._orders.items() if o.order_id == order_id), None)
         if key is None or key not in self._orders:
-            raise ExchangeError(f"{self.name}: unknown order")
+            raise OrderNotFound(f"{self.name}: unknown order")
         return self._orders[key]
+
+    def is_order_final(self, order: OrderState) -> bool:
+        # Simulated market IOC orders never rest, including a partially filled IOC.
+        return order.status not in (OrderStatus.NEW, OrderStatus.UNKNOWN)
 
     async def get_fills(self, symbol: str | None = None) -> list[PaperFill]:
         return [f for f in self.fills if symbol is None or f.symbol == symbol]
@@ -308,6 +313,8 @@ class PaperVenue(ExchangeAdapter):
         status = (OrderStatus.FILLED if filled >= quantity else
                   OrderStatus.PARTIALLY_FILLED if filled > 0 else OrderStatus.CANCELED)
         if filled > 0:
+            if not reduce_only and not self.entry_permitted():
+                raise PaperRejected(f"{self.name}: new exposure paused before fill")
             self._apply_fill(symbol, side, filled, avg, fee)
             self.fills.append(PaperFill(client_order_id, symbol, side, filled, avg, fee, self._clock.now(), mid))
         order = self._state(symbol, client_order_id, side, quantity, filled, avg, fee, reduce_only, status)

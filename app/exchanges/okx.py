@@ -89,6 +89,7 @@ from typing import Any
 from app.domain.market import Candle, FundingInfo, InstrumentMeta, OrderBook, Ticker
 
 from ._common import (
+    COOLDOWN_RATE_LIMIT_SECONDS,
     PublicMarketDataAdapter,
     book_levels,
     check_positive,
@@ -157,6 +158,7 @@ class OkxSwapAdapter(PublicMarketDataAdapter):
                 return data
             message = str(body.get("msg", ""))[:120]
         if code in _RATE_LIMIT_CODES:
+            self._http.trip(COOLDOWN_RATE_LIMIT_SECONDS, f"rate limit code={code}")  # audit H5
             raise ExchangeRequestError(f"{self.name}: rate limit (code={code}) on {path}; not retried")
         raise ExchangeRequestError(f"{self.name}: {path} failed (code={code}, msg={message})")
 

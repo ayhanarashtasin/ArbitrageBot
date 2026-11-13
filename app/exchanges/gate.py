@@ -101,6 +101,7 @@ from typing import Any
 from app.domain.market import Candle, FundingInfo, InstrumentMeta, OrderBook, Ticker
 
 from ._common import (
+    COOLDOWN_RATE_LIMIT_SECONDS,
     TIMEFRAME_MS,
     PublicMarketDataAdapter,
     book_levels,
@@ -170,6 +171,7 @@ class GateUsdtFuturesAdapter(PublicMarketDataAdapter):
             label = str(body.get("label"))[:60]
             message = str(body.get("message") or body.get("detail") or "")[:120]
             if label == "TOO_MANY_REQUESTS":
+                self._http.trip(COOLDOWN_RATE_LIMIT_SECONDS, f"rate limit {label}")  # audit H5
                 raise ExchangeRequestError(f"{self.name}: rate limit ({label}) on {path}; not retried")
             raise ExchangeRequestError(
                 f"{self.name}: {path} failed (label={label}{', message=' + message if message else ''})"

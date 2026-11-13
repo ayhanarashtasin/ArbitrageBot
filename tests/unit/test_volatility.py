@@ -101,3 +101,23 @@ def test_the_candle_request_fits_every_adapters_per_call_limit():
               "okx": okx._MAX_CANDLES, "gate": gate._MAX_CANDLES, "mexc": mexc._MAX_KLINES, "blofin": blofin._MAX_CANDLES}
     need = candles_needed(TradingSettings(_env_file=None).resolve())
     assert all(need <= cap for cap in limits.values()), {k: v for k, v in limits.items() if need > v}
+
+
+@pytest.mark.parametrize("kind", ["gap", "duplicate", "unordered", "future", "stale", "invalid_price"])
+def test_invalid_live_candle_evidence_never_produces_an_entry_score(kind):
+    from tests.unit.helpers import T0
+    c = candles([100] * 650, start=T0 - timedelta(minutes=650))
+    if kind == "gap":
+        c.pop(100)
+    elif kind == "duplicate":
+        c.insert(100, c[100])
+    elif kind == "unordered":
+        c.reverse()
+    elif kind == "future":
+        c.append(c[-1].model_copy(update={"open_time": T0}))
+    elif kind == "stale":
+        c = [v.model_copy(update={"open_time": v.open_time - timedelta(days=1)}) for v in c]
+    else:
+        c[20] = c[20].model_copy(update={"close": D(0)})
+    score = low_vol_score(c, c, rv_window=60, basis_window=60, min_observations=500, now=T0)
+    assert not score.available and not entry_allowed(score, D(60))

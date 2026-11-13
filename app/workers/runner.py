@@ -12,17 +12,20 @@ import time
 
 from app.core.clock import Clock
 from app.core.health import Health
+from app.core.loop_monitor import LoopMonitor
+from app.core.version import code_version, describe
 from app.core.trading_config import ResolvedParams, TradingSettings
 from app.domain.trade import TradeState
 from app.execution.engine import TradeEngine
 from app.notifications.notifier import Notifier
-from app.persistence.repository import Repository
+from app.persistence.repository import SELECTIONS_MIGRATION_KEY, Repository
 from app.workers.scanner import Scanner, scan_stale_seconds
 
 log = logging.getLogger(__name__)
 ERROR_ALERT_EVERY_SECONDS = 300
 # The engine loop reports every 1-15 s; three minutes of silence means it is stuck, not slow.
 ENGINE_STALE_SECONDS = 180.0
+TRADE_STEP_WARNING_SECONDS = 30.0
 # Live mode: every venue's readiness check is repeated this often, so a venue the user fixes becomes usable and a venue
 # that breaks stops opening trades, without a restart.
 LIVE_READINESS_EVERY_SECONDS = 1800
@@ -51,9 +54,14 @@ class Runner:
         self._last_error_alert = 0.0
         self._readiness_at = 0.0
         self.loop_metrics: dict[str, dict] = {}
+        self._trade_tasks: dict[str, asyncio.Task] = {}
+        self._step_started: dict[str, float] = {}
+        self.loop_monitor = LoopMonitor(health)
+        self.version: dict = {"commit": "unknown", "dirty": None}
 
     def stop(self) -> None:
         self._stop.set()
+        self.loop_monitor.stop()
         if self.scanner is not None:
             self.scanner.stopping = True  # a sweep in progress ends early instead of holding up the shutdown
 
@@ -61,10 +69,17 @@ class Runner:
         """Recover unfinished trades before anything else. Returns trades that need a human."""
         provenance = {k: v for k, v in self.params.provenance.items() if v == "paper_default"}
         live = self.params.run_mode == "live"
+        self.version = code_version()
         await self.notifier.alert(
             "startup", f"mode={self.params.run_mode}, {'LIVE TRADING ENABLED: real orders' if live else 'live disabled'}, "
-                       f"assets={self.settings.scan_assets}, {len(provenance)} parameters use paper defaults",
+                       f"assets={self.settings.scan_assets}, {len(provenance)} parameters use paper defaults, "
+                       f"code {describe(self.version)}",
             severity="warning" if live else "info")
+        unconfigured = [name.upper() for name in ("max_daily_realized_loss_usd", "max_consecutive_losses",
+                        "loss_reentry_cooldown_minutes") if getattr(self.params, name) is None]
+        if unconfigured:
+            await self.notifier.alert("startup", "Entry loss controls are UNCONFIGURED: " + ", ".join(unconfigured),
+                                      severity="warning")
         if self._live:
             await self.check_live_venues()  # first: it also measures each venue's clock for the signed requests
         manual = await self.engine.recover()
@@ -86,7 +101,7 @@ class Runner:
         names = list(provider.clients)
         results = await asyncio.gather(*(provider.clients[n].readiness() for n in names), return_exceptions=True)
         ready, report = set(), {}
-        for name, result in zip(names, results):
+        for name, result in zip(names, results, strict=True):
             if isinstance(result, BaseException):
                 self.health.mark(f"live:{name}", False, _brief(result), stale_after=2 * LIVE_READINESS_EVERY_SECONDS)
                 report[name] = {"ok": False, "checks": [{"name": "readiness", "ok": False, "detail": _brief(result)}]}
@@ -142,6 +157,12 @@ class Runner:
         troubled = [f"{t.id} {self.engine.state_of(t).value}" for t in active
                     if self.engine.state_of(t) in UNHEALTHY_TRADE_STATES]
         troubled += [f"{trade_id} not rebuilt after the restart" for trade_id in self.engine.recovery_pending]
+        troubled += [f"{trade_id}: {reason}" for trade_id, reason in self.engine.recovery_issues.items()]
+        troubled += [f"{t.id}: exit waiting on {', '.join(t.exit_wait)}" for t in self.engine.active.values()
+                     if t.exit_wait]
+        troubled += [f"{tid}: risk step running for {time.monotonic() - started:.0f}s"
+                     for tid, started in self._step_started.items()
+                     if time.monotonic() - started > TRADE_STEP_WARNING_SECONDS]
         detail = f"{len(self.engine.active)} active trades"
         if troubled:
             self.health.mark("engine", False, detail + "; not healthy: " + ", ".join(troubled),
@@ -166,33 +187,109 @@ class Runner:
         return ENGINE_STALE_SECONDS
 
     async def engine_loop(self) -> None:
-        while not self._stop.is_set():
-            if await self._guard("engine", self.engine.run_once()):
+        """Supervise independent trade loops, rather than a barrier at the slowest venue every cycle."""
+        try:
+            while not self._stop.is_set():
+                for tid, task in list(self._trade_tasks.items()):
+                    if task.done():
+                        if not task.cancelled() and task.exception() is not None:
+                            log.error("trade loop %s failed", tid, exc_info=task.exception())
+                        self._trade_tasks.pop(tid)
+                for tid, active in list(self.engine.active.items()):
+                    if tid not in self._trade_tasks and tid not in self.engine.recovering:
+                        self._trade_tasks[tid] = asyncio.create_task(self._trade_loop(active))
                 self.mark_engine_health()
-            self.mark_database_health()
-            await self._sleep(self.engine.recommended_delay())
+                self.mark_database_health()
+                await self._sleep(1)
+        finally:
+            # On graceful stop, let in-flight submissions finish and persist their outcomes. The
+            # application's bounded shutdown cancels this supervisor only if that takes too long.
+            tasks = list(self._trade_tasks.values())
+            if asyncio.current_task().cancelling():
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _trade_loop(self, active) -> None:
+        name = "trade:" + active.id
+        while not self._stop.is_set() and self.engine.active.get(active.id) is active:
+            self._step_started[active.id] = time.monotonic()
+            try:
+                ok = await self._guard(name, self.engine.step(active))
+                if ok:
+                    self.health.mark(name, True, active.state.value, expire_after=ENGINE_STALE_SECONDS)
+            finally:
+                self._step_started.pop(active.id, None)
+            if active.id not in self.engine.active:
+                break
+            delay = 1 if active.exit_mode == "emergency" else (
+                5 if active.state in (TradeState.ENTERING, TradeState.EXITING, TradeState.DEGRADED,
+                                      TradeState.RECONCILING, TradeState.ERROR) else 15)
+            await self._sleep(delay)
+
+    async def maintenance_loop(self) -> None:
+        """Recovery and late settlements never form a barrier in front of active-trade management."""
+        while not self._stop.is_set():
+            if await self._guard("recovery", self.engine._retry_pending_recovery()):
+                self.health.mark("recovery", True, "checked", stale_after=ENGINE_STALE_SECONDS)
+            if await self._guard("funding reconciliation", self.engine.reconcile_closed_funding()):
+                self.health.mark("funding reconciliation", True, "checked", stale_after=ENGINE_STALE_SECONDS)
+            await self._sleep(30)
 
     async def scan_loop(self) -> None:
         database_retries = 0
         while not self._stop.is_set():
-            if self._live and time.monotonic() - self._readiness_at > LIVE_READINESS_EVERY_SECONDS:
-                await self._guard("live readiness", self.check_live_venues())
-            if self.scanner.database_source or (self.engine.kill.entries_allowed and not self.engine.blocked()):
-                assets = await self.scanner.resolve_assets(self.settings.scan_assets, self.settings.exclude_assets)
-                await self._guard("scanner", self.scanner.scan_all(assets))
-            else:  # paused on purpose: say so, rather than let the last sweep's report go stale and red
-                self.health.mark("scanner", True, "not scanning: new entries are paused or blocked",
-                                 stale_after=scan_stale_seconds(self.params))
-            if self.scanner.database_source:
-                from app.providers.zerodelta.postgres import next_refresh
-                delay = (next_refresh(self.clock.now(), self.scanner.zd_settings.refresh_minute)
-                         - self.clock.now()).total_seconds()
-                database_retries = database_retries + 1 if (self.scanner._zd_alerted or self.scanner.sweep.get("partial")) else 0
-                if 0 < database_retries <= self.scanner.zd_settings.max_retries:
-                    delay = min(delay, 60)
-                await self._sleep(delay)
-            else:
-                await self._sleep(self.params.scan_interval_seconds)
+            delay: float = self.params.scan_interval_seconds
+            try:  # audit 2026-11-13 (L6): an error outside the sweep itself must not end this loop for good
+                if self._live and time.monotonic() - self._readiness_at > LIVE_READINESS_EVERY_SECONDS:
+                    await self._guard("live readiness", self.check_live_venues())
+                if self.scanner.database_source or (self.engine.kill.entries_allowed and not self.engine.blocked()):
+                    assets = await self.scanner.resolve_assets(self.settings.scan_assets, self.settings.exclude_assets)
+                    await self._guard("scanner", self.scanner.scan_all(assets))
+                else:  # paused on purpose: say so, rather than let the last sweep's report go stale and red
+                    self.health.mark("scanner", True, "not scanning: new entries are paused or blocked",
+                                     stale_after=scan_stale_seconds(self.params))
+                if self.scanner.database_source:
+                    from app.providers.zerodelta.postgres import next_refresh
+                    delay = (next_refresh(self.clock.now(), self.scanner.zd_settings.refresh_minute)
+                             - self.clock.now()).total_seconds()
+                    database_retries = database_retries + 1 if (self.scanner._zd_alerted or self.scanner.sweep.get("partial")) else 0
+                    if 0 < database_retries <= self.scanner.zd_settings.max_retries:
+                        delay = min(delay, 60)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the scan loop must survive; retry in a minute
+                log.exception("scan loop iteration failed outside the sweep")
+                self.health.mark("scanner", False, _brief(exc), stale_after=scan_stale_seconds(self.params))
+                delay = 60
+            await self._sleep(delay)
+
+    async def migration_loop(self) -> None:
+        """One-time conversion of selections saved before selection_scores existed, in small batches off the event
+        loop. Until it finishes no saved pick is due for its week-later assessment (see Repository.due_selections)."""
+        outcome: dict[str, bool] = {}
+
+        async def step() -> None:
+            outcome["done"] = await self.repo.offload(self.repo.migrate_selections_step)
+
+        while not self._stop.is_set():
+            outcome.clear()
+            if not await self._guard("selection migration", step()):
+                await self._sleep(30)  # a locked or unavailable database: try again later, never in a tight loop
+                continue
+            state = self.repo.get_kv(SELECTIONS_MIGRATION_KEY) or {}
+            if outcome.get("done"):
+                if state.get("end_id"):
+                    log.info("saved selections converted: %s evidence sets compacted, %s duplicates replaced by a "
+                             "pointer, %s assessments moved to selection_scores", state.get("compacted", 0),
+                             state.get("deduplicated", 0), state.get("scores", 0))
+                self.health.mark("selection migration", True, "done", expire_after=600)
+                return
+            self.health.mark("selection migration", True,
+                             f"converting saved selections: {state.get('next_id', 0)}/{state.get('end_id', 0)}",
+                             stale_after=ENGINE_STALE_SECONDS)
+            await self._sleep(0.2)
 
     async def watch_loop(self) -> None:
         while not self._stop.is_set():
@@ -209,5 +306,12 @@ class Runner:
             pass
 
     async def run(self) -> None:
-        await self.startup()
-        await asyncio.gather(self.engine_loop(), self.scan_loop(), self.watch_loop())
+        monitor = asyncio.create_task(self.loop_monitor.heartbeat())
+        try:
+            await self.startup()
+            await asyncio.gather(self.engine_loop(), self.scan_loop(), self.watch_loop(), self.maintenance_loop(),
+                                 self.migration_loop())
+        finally:
+            self.loop_monitor.stop()
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)

@@ -327,3 +327,10 @@ def test_blofin_finished_orders_are_found_in_history():
     o = go(client(BlofinPrivate, rec).get_order(m, CID))
     assert o.status is OrderStatus.FILLED and o.filled_quantity == D("0.015")
     assert [r.url.path for r in rec.requests] == ["/api/v1/trade/order-detail", "/api/v1/trade/orders-history"]
+
+
+def test_blofin_an_unknown_lookup_error_is_not_order_absence():
+    m = meta("BTC-USDT", multiplier="0.001", step="0.001")
+    rec = Recorder({"code": "152002", "msg": "Parameter error"}, {"code": "0", "data": []})
+    with pytest.raises(ExchangeRequestError):
+        go(client(BlofinPrivate, rec).get_order(m, CID))

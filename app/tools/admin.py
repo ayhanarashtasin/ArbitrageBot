@@ -20,7 +20,8 @@ from dotenv import dotenv_values, set_key
 from app.core.trading_config import TradingSettings
 
 ENDPOINTS = {"pause": "pause-new-entries", "resume": "resume-entries",
-             "flatten": "emergency-flatten", "clear-flatten": "clear-emergency-flatten"}
+              "flatten": "emergency-flatten", "clear-flatten": "clear-emergency-flatten",
+              "reset-loss-guards": "reset-loss-guards"}
 
 
 def setup(env_file: Path) -> dict:

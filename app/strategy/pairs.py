@@ -134,7 +134,7 @@ def generate_pairs(analysis: AssetAnalysis, settings: ZeroDeltaSettings, *,
         # Orient so the hedge earns on average: short the venue with the higher mean funding.
         long_m, short_m, sign = (a, b, 1) if mean_ab >= 0 else (b, a, -1)
         edges = [sign * v for _, v in window]
-        stats = compute_edge_stats(edges) if coverage.status == "OK" else None
+        stats = compute_edge_stats(edges, [t for t, _ in window]) if coverage.status == "OK" else None
 
         long_leg, short_leg = _leg(long_m), _leg(short_m)
         if as_of is not None and window:

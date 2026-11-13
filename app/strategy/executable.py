@@ -57,6 +57,21 @@ def depth_notional(book: OrderBook, side: Side, levels: int | None = None) -> De
     return sum((lv.price * lv.quantity for lv in book_side[:levels]), D(0))
 
 
+def vwap_for_quantity(book: OrderBook, side: Side, quantity: Decimal) -> Decimal | None:
+    """Executable price for the SAME base quantity on either side. Never price an unfilled remainder."""
+    if not quantity.is_finite() or quantity <= 0:
+        return None
+    remaining, spent = quantity, D(0)
+    for level in (book.asks if side is Side.BUY else book.bids):
+        take = min(remaining, level.quantity)
+        if take > 0:
+            spent += take * level.price
+            remaining -= take
+        if remaining <= 0:
+            return spent / quantity
+    return None
+
+
 def entry_spread(p_long_buy: Decimal, p_short_sell: Decimal) -> tuple[Decimal, Decimal]:
     """(entry_spread_pct, negative_spread_cost_pct) as fractions (section 18).
 

@@ -122,6 +122,18 @@ def test_negative_edge_loses_money_and_reports_no_positive_hours():
     assert r.funding_income < 0 and r.net < r.funding_income and r.positive_hours_ratio == 0
 
 
+def test_replay_stops_a_decayed_entry_before_finishing_the_six_hour_plan():
+    from app.core.trading_config import TradingSettings
+    from app.strategy.simulation import SimRules
+    rules = SimRules.from_params(TradingSettings(_env_file=None).resolve())
+    rates = hourly(0, 25)
+    result = simulate_pair(rates, rates, notional_usd=D(1000), child_cap_usd=D(100), entry_minutes=360,
+                           long_fee=D("0.0005"), short_fee=D("0.0005"), slippage_bps=D(0), rules=rules)
+    assert result.exit_reason == "edge_decayed" and result.held_hours == 3
+    assert result.entry_fees == D("0.10")  # one $100 slice, two 5-bps legs, not a full-size entry
+    assert result.exit_fees == D("0.10") and result.net == D("-0.20")
+
+
 def test_curve_ends_at_the_final_net_and_drawdown_is_measured():
     r = sim(0.00, 0.001)
     assert r.curve[-1][1] == r.net and r.curve[0][0] == T0

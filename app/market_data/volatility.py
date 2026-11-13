@@ -17,7 +17,7 @@ Fewer than VOL_MIN_OBSERVATIONS rolling values means the score is unavailable an
 
 import statistics
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from app.domain.market import Candle
@@ -68,7 +68,25 @@ def low_vol_score(
     rv_window: int,
     basis_window: int,
     min_observations: int,
+    now: datetime | None = None,
 ) -> VolScore:
+    for label, candles in (("long", long_candles), ("short", short_candles)):
+        times = [c.open_time for c in candles]
+        reason = None
+        if any(t.tzinfo is None or t.second or t.microsecond for t in times):
+            reason = "invalid one-minute candle timestamps"
+        elif any(b - a != timedelta(minutes=1) for a, b in zip(times, times[1:])):
+            reason = "missing, duplicate or unordered one-minute candles"
+        elif any(not c.close.is_finite() or c.close <= 0 for c in candles):
+            reason = "invalid candle prices"
+        elif now is not None and times:
+            last_close = times[-1] + timedelta(minutes=1)
+            if last_close > now:
+                reason = "unclosed/future candle"
+            elif now - last_close > timedelta(minutes=2):
+                reason = "stale one-minute candles"
+        if reason:
+            return VolScore(False, None, None, None, 0, 0, f"{label}: {reason}")
     aligned = align_closes(long_candles, short_candles)
     if len(aligned) < max(rv_window, basis_window) + 2:
         return VolScore(False, None, None, None, 0, 0, "not enough aligned 1-minute candles")

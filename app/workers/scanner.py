@@ -36,7 +36,8 @@ from app.execution.venue_provider import UnsupportedVenue
 from app.market_data.earnings import CRYPTO, EarningsCalendar, asset_class
 from app.market_data.volatility import VolScore, candles_needed, low_vol_score
 from app.notifications.notifier import Notifier
-from app.persistence.repository import DB_OUTAGE_ERRORS, Repository
+from app.persistence.evidence import compact as compact_evidence, sample_counts as evidence_sample_counts
+from app.persistence.repository import DB_OUTAGE_ERRORS, Repository, selection_key
 from app.providers.zerodelta import ZeroDeltaAuthError, ZeroDeltaError, ZeroDeltaProvider, ZeroDeltaRateLimitError
 from app.providers.zerodelta.models import AssetAnalysis
 from app.providers.zerodelta.provider import MAX_HOURLY_DAYS
@@ -68,6 +69,10 @@ PRICE_SOURCES = ("Binance USDT", "Bybit USDT", "Hyperliquid", "OKX", "Gate", "ME
 # tradable pick of every sweep for days and failed legs_track_same_underlying every time, wasting one of three slots.
 PERMANENT_CHECKS = frozenset({"legs_track_same_underlying"})
 PARK_FOR = timedelta(hours=24)
+# A pick whose Zero Delta funding disagrees with its venues in this many sweeps IN A ROW is set aside as well.
+# Audit 2026-11-13 (M7): BTW, IRYS and IOST were re-selected and re-verified for days (50-67 mismatch warnings each).
+# Counted per sweep, not per one-minute watch check: Zero Delta's data only changes once a sweep.
+MISMATCH_SWEEPS_TO_PARK = 3
 
 
 def scan_stale_seconds(params: ResolvedParams) -> float:
@@ -150,6 +155,9 @@ class Scanner:
         self._bars: dict[str, dict[datetime, Bar]] = {}
         self._selected_keys: set[tuple] = set()
         self._parked: dict[tuple, tuple[datetime, str]] = {}  # pair key -> (set aside until, failed checks)
+        self._mismatch_sweeps: dict[tuple, int] = {}  # pair key -> sweeps in a row whose verification was a mismatch
+        self._recorded_this_sweep: set[tuple] = set()  # (kind, asset, long, short) already saved by this sweep
+        self._evidence_saved_this_sweep: set[tuple] = set()  # (asset, long, short) whose evidence is saved
         self._enter_lock = asyncio.Lock()  # the sweep and the watch never open the same pair twice
         self.discovery: dict = {}
         self._db_markets: dict[str, set[str]] = {}
@@ -292,14 +300,15 @@ class Scanner:
             log.warning("verification of %s/%s failed: %s", pair.long_leg.venue_name, pair.short_leg.venue_name, exc)
             if self.health:
                 self.health.mark(f"venue:{pair.long_leg.venue_name}/{pair.short_leg.venue_name}", False, str(exc),
-                                 expire_after=scan_stale_seconds(self.params))
+                                 expire_after=scan_stale_seconds(self.params), critical=False)
             return None
         if self.health:
             self.health.mark(f"venue:{pair.long_leg.venue_name}/{pair.short_leg.venue_name}", True,
-                             "direct venue data fetched successfully", expire_after=scan_stale_seconds(self.params))
+                             "direct venue data fetched successfully", expire_after=scan_stale_seconds(self.params),
+                             critical=False)
         vol: VolScore = low_vol_score(long_c, short_c, rv_window=self.params.rv_window_minutes,
                                       basis_window=self.params.basis_vol_window_minutes,
-                                      min_observations=self.params.vol_min_observations)
+                                      min_observations=self.params.vol_min_observations, now=self.clock.now())
         block = self._earnings_block.get(pair.asset)
         if self.earnings is not None:
             cls = asset_class([long_meta.underlying_type, short_meta.underlying_type])
@@ -378,7 +387,7 @@ class Scanner:
         # Pure computation, 0.3-0.4 s per run for BTC or ETH (measured live): in a worker thread, so the event loop
         # that also runs the trades and the API is not held for it (two big coins at once paused it ~2 s per sweep).
         pairs, earlier = await asyncio.to_thread(self._candidate_pairs, analysis, newest)
-        self._persist_discovery(analysis, pairs)
+        await self.repo.offload(self._persist_discovery, analysis, pairs)
         report.market_validation = [{"venue": m.snapshot.venue_name, "exchange": m.snapshot.exchange_key,
             "symbol": m.snapshot.market_identifier, "eligible": m.eligible, "reasons": list(m.reasons),
             "source_time": m.snapshot.timestamp.isoformat() if m.snapshot.timestamp else None,
@@ -529,9 +538,20 @@ class Scanner:
         }
         if self.database_source and p.asset in self._found:
             kept = self._found[p.asset][0]
-            row["funding_evidence"] = {v: [o.model_dump(mode="json") for o in kept.histories.get(v, ())]
-                                       for v in (p.long_leg.venue_name, p.short_leg.venue_name)}
+            evidence = {v: [o.model_dump(mode="json") for o in kept.histories.get(v, ())]
+                        for v in (p.long_leg.venue_name, p.short_leg.venue_name)}
+            row.update(compact_evidence(evidence) or {"funding_evidence": evidence})  # lossless, about 5x smaller
+            row["evidence_samples"] = evidence_sample_counts(row)
         return row
+
+    @staticmethod
+    def _without_evidence(selection: dict) -> dict:
+        """The selection as the dashboard and a restart need it: evidence stays in the saved selection rows only."""
+        out = dict(selection)
+        for kind in ("overall", "tradable"):
+            out[kind] = [{k: v for k, v in row.items() if k not in ("funding_evidence", "funding_evidence_format")}
+                         for row in selection.get(kind, [])]
+        return out
 
     def _select(self, pairs: list[PairAnalytics], *, with_earnings: bool = True) -> tuple[list[Pick], list[Pick]]:
         """with_earnings=False is the walk-forward replay of an earlier week: today's earnings blackout and today's
@@ -555,12 +575,24 @@ class Scanner:
             return None
         return f"set aside until {until:%Y-%m-%d %H:%M} UTC: failed {failed}"
 
+    def _count_mismatch(self, pair: PairAnalytics, decision: Decision) -> None:
+        """Called once per sweep verification: how many sweeps in a row this pick was a Zero Delta mismatch."""
+        key = self._key(pair)
+        if decision.outcome is Outcome.MISMATCH:
+            self._mismatch_sweeps[key] = self._mismatch_sweeps.get(key, 0) + 1
+        else:
+            self._mismatch_sweeps.pop(key, None)
+
     def _park_if_permanent(self, pair: PairAnalytics, decision: Decision) -> bool:
         """True when the pair failed a check that will not clear within hours: it leaves the watch and the next
         selection, so its slot goes to the next best pair."""
         failed = sorted(c.name for c in decision.checks if not c.passed and c.name in PERMANENT_CHECKS)
+        sweeps = self._mismatch_sweeps.get(self._key(pair), 0)
+        if not failed and decision.outcome is Outcome.MISMATCH and sweeps >= MISMATCH_SWEEPS_TO_PARK:
+            failed = [f"zero_delta_exchange_mismatch in {sweeps} sweeps in a row"]
         if not failed:
             return False
+        self._mismatch_sweeps.pop(self._key(pair), None)
         self._parked[self._key(pair)] = (self.clock.now() + PARK_FOR, ", ".join(failed))
         self._forward_status(pair, "set_aside", f"set aside for {PARK_FOR.total_seconds() / 3600:.0f} h: "
                              + ", ".join(failed))
@@ -621,7 +653,8 @@ class Scanner:
         firsts: dict[str, PairAnalytics] = {}
         for k in overall + tradable + wf_overall + wf_tradable:
             firsts.setdefault(k.pair.asset, k.pair)
-        self._bars = {}
+        # Hourly prices are cleared once per sweep (scan_all / _scan_postgres), not per selection: re-selecting after a
+        # set-aside pick used to fetch every pick's candles again (audit 2026-11-13, L7).
         await self._load_bars(set(firsts), firsts)
 
         def rows(picks: list[Pick]) -> list[dict]:
@@ -641,14 +674,29 @@ class Scanner:
                      "leverage": float(self.params.target_leverage),
                      "overall": rows(overall), "tradable": rows(tradable), "rule_check": rule_check}
         self.last_selection = selection
-        self.repo.set_kv("last_selection", selection)
+        # Off the event loop: these rows carry the frozen evidence (audit 2026-11-13, C1/H4).
+        await self.repo.offload(self.repo.set_kv, "last_selection", self._without_evidence(selection))
         from app.persistence import models as m
         now = self.clock.now()
+        rows = []
         for kind in ("overall", "tradable"):
             for row in selection[kind]:
-                self.repo.record(m.Selection, run_at=now, kind=kind, rank=row["rank"], asset=row["asset"],
-                              long_venue=row["long"], short_venue=row["short"], score_apr=D(str(row["score_apr"])),
-                              tradable=row["tradable"], why_not=(row["why_not"] or "")[:200] or None, detail=row)
+                key = (kind, row["asset"], row["long"], row["short"])
+                if key in self._recorded_this_sweep:
+                    continue  # re-selected after a set-aside pick: each pick is saved once per sweep (audit L7)
+                self._recorded_this_sweep.add(key)
+                detail, pick = row, (row["asset"], row["long"], row["short"])
+                if "funding_evidence" in row and pick in self._evidence_saved_this_sweep:
+                    # The same pick in both lists has the same evidence: keep one copy per sweep (audit H4).
+                    detail = {k: v for k, v in row.items() if k not in ("funding_evidence", "funding_evidence_format")}
+                    detail["funding_evidence_in"] = "the first row of this pick in the same sweep"
+                elif "funding_evidence" in row:
+                    self._evidence_saved_this_sweep.add(pick)
+                rows.append((m.Selection, dict(
+                    run_at=now, kind=kind, rank=row["rank"], asset=row["asset"], long_venue=row["long"],
+                    short_venue=row["short"], score_apr=D(str(row["score_apr"])), tradable=row["tradable"],
+                    why_not=(row["why_not"] or "")[:200] or None, detail=detail)))
+        await self.repo.offload(self.repo.record_many, rows)
         self.repo.set_kv("rule_check", {**rule_check, "at": now.isoformat()})
         keys = {(k.pair.asset, k.pair.long_leg.venue_name, k.pair.short_leg.venue_name) for k in tradable}
         if keys and keys != self._selected_keys:
@@ -692,6 +740,7 @@ class Scanner:
                 self._record(pair, decision, report)
                 self._watch_seen[self._key(pair)] = (decision.outcome, tuple(decision.reasons))
                 await self._announce(pair, decision)
+                self._count_mismatch(pair, decision)
                 if self._park_if_permanent(pair, decision):
                     continue  # not watched: it cannot pass, and the next sweep gives its slot to another pair
                 if await self._admit(pair, decision, report, found[pair.asset][0]):
@@ -750,7 +799,8 @@ class Scanner:
         if self.database_source:
             return await self._scan_postgres(assets)
         started = self.clock.now()
-        self._due_selections = self.repo.due_selections()
+        self._bars, self._recorded_this_sweep, self._evidence_saved_this_sweep = {}, set(), set()
+        self._due_selections = await self.repo.offload(self.repo.due_selections)
         self.progress = {"running": True, "done": 0, "total": len(assets), "started_at": started.isoformat(),
                          "finished_at": None}
         sem = asyncio.Semaphore(max(1, self.params.sweep_concurrency))
@@ -851,14 +901,16 @@ class Scanner:
     async def _scan_postgres(self, assets: list[str]) -> list[ScanReport]:
         """Summary-first discovery; only shortlist markets and due frozen picks reach the raw table."""
         started = self.clock.now()
-        self._due_selections = self.repo.due_selections()
+        self._bars, self._recorded_this_sweep, self._evidence_saved_this_sweep = {}, set(), set()
+        # Off the event loop. Audit 2026-11-13 (C1): this lookup, run inline, froze every trade for 2-4.6 minutes.
+        self._due_selections = await self.repo.offload(self.repo.due_selections)
         self.progress = {"running": True, "done": 0, "total": 0, "started_at": started.isoformat()}
         found, reports = {}, {}
         try:
             if self.zd is None:
                 raise ZeroDeltaError("Zero Delta database is not configured")
             batch = await self.zd.refresh_summary()
-            self.repo.save_summary_batch(batch.model_dump(mode="json"))
+            await self.repo.offload(lambda: self.repo.save_summary_batch(batch.model_dump(mode="json")))  # ~2.3 MB
             pool = screen_summary(batch, None if "ALL" in assets else set(assets), self._excluded_assets,
                 self.zd_settings.min_avg_24h_volume_usd, self.zd_settings.research_pair_limit, self._exec_source)
             self._db_markets, self._db_symbols = {}, {}
@@ -932,7 +984,7 @@ class Scanner:
             await self._score_saved_picks(found)
             if self._zd_alerted is None:
                 # A permanently incompatible pick does not waste a slot until the next hour.
-                for attempt in range(len(pool) + 1):
+                for _attempt in range(len(pool) + 1):
                     if self.stopping:
                         break
                     parked_before = len(self._parked)
@@ -1014,8 +1066,11 @@ class Scanner:
             log.info("candidate rejected %s: %s", label, ", ".join(decision.reasons))
 
     async def _try_open(self, pair: PairAnalytics, decision: Decision, report: ScanReport,
-                        analysis, *, shadow: bool = False) -> bool:
+                         analysis, *, shadow: bool = False, original: Decision | None = None) -> bool:
         if not self.engine.kill.entries_allowed or self.engine.blocked():
+            return False
+        if (reason := self.engine.admission_block(pair.asset, shadow=shadow)):
+            report.note = f"entry guard: {reason}"
             return False
         ok, why = (True, "") if shadow else self.engine.portfolio_room(pair)
         if not ok:
@@ -1024,11 +1079,15 @@ class Scanner:
         try:
             # asset_class travels with the trade: OKX, BloFin and MEXC do not label stock contracts, so the engine's
             # per-slice earnings check needs the sweep's classification (from the venues that do label them).
+            # A research trial keeps the outcome the validator actually reached (audit 2026-11-13, M10: every trial was
+            # stored as "ENTER" although its forecast had rejected it).
             trade = await self.engine.open_trade(pair, {"decision": {
-                "outcome": decision.outcome.value, "metrics": decision.metrics,
+                "outcome": (original or decision).outcome.value,
+                "admitted_as": "shadow_research" if shadow else "profit_gated", "metrics": decision.metrics,
                 "checks": [c.__dict__ for c in decision.checks]},
                 "asset_class": self._asset_class.get(pair.asset, CRYPTO)}, shadow=shadow)
-        except (RuntimeError, ExchangeError, UnsupportedVenue, *DB_OUTAGE_ERRORS) as exc:
+        except (RuntimeError, ExchangeError, UnsupportedVenue, ValueError, *DB_OUTAGE_ERRORS) as exc:
+            # ValueError: a malformed book or plan must cost one pick, never the rest of the sweep (audit L5).
             # a trade that cannot be recorded is not opened (DB_OUTAGE_ERRORS: the database is locked or down)
             report.note = f"not opened: {type(exc).__name__}: {exc}"[:300]
             # A plain RuntimeError is the engine's deliberate refusal (trial capacity, a portfolio limit, the kill
@@ -1049,12 +1108,19 @@ class Scanner:
         return True
 
     def _forward_status(self, pair, status, reason=None, trade_id=None) -> None:
+        """Note a pick's forward-trial status. Only a change is saved, and only the small status record: rewriting
+        the whole selection once a minute per waiting pick wrote ~2.5 GB a day (audit 2026-11-13, M3)."""
         value = {"status": status, "reason": reason, "trade_id": trade_id}
+        changed = False
         for kind in ("overall", "tradable"):
             for row in self.last_selection.get(kind, []):
-                if (row["asset"], row["long"], row["short"]) == self._key(pair):
+                if (row["asset"], row["long"], row["short"]) == self._key(pair) and row.get("forward") != value:
                     row["forward"] = value
-        self.repo.set_kv("last_selection", self.last_selection)
+                    changed = True
+        if changed:
+            self.repo.set_selection_forward(self.last_selection.get("at"), {
+                selection_key(row): row["forward"] for kind in ("overall", "tradable")
+                for row in self.last_selection.get(kind, []) if row.get("forward")})
 
     async def _admit(self, pair, decision, report, kept) -> bool:
         if decision.outcome is Outcome.ENTER and await self._try_open(pair, decision, report, kept):
@@ -1066,7 +1132,7 @@ class Scanner:
             trial = Decision(Outcome.ENTER,
                              [replace(c, blocking="info") if c.name == "expected_net_edge" else c for c in decision.checks],
                              decision.metrics)
-            if await self._try_open(pair, trial, report, kept, shadow=True):
+            if await self._try_open(pair, trial, report, kept, shadow=True, original=decision):
                 return True
         self._forward_status(pair, "waiting", ", ".join(filter(None, [", ".join(decision.reasons), report.note])))
         return False

@@ -138,7 +138,7 @@ async def settle(repo: Repository, settings: TradingSettings, trade_id: str, rea
 
     provider = PaperVenueProvider(lambda venue: None, clock, repo)
     venues, closing = {}, []
-    for role, (venue_name, symbol) in roles.items():
+    for role, (_venue_name, symbol) in roles.items():
         venue = provider._paper(FixedPriceSource(names[role], prices[role], clock), trade_id, role, params)
         venue.restore(accounts[role])
         venues[role] = venue

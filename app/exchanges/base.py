@@ -39,6 +39,10 @@ class SymbolNotFound(ExchangeError):
     """No tradable perpetual matches the requested base/quote/settle on this venue."""
 
 
+class OrderNotFound(ExchangeError):
+    """The venue explicitly confirmed that this order does not exist."""
+
+
 class ExchangeAdapter(ABC):
     name: str  # matches the venue key used in the venue map, e.g. "binance_usdt_m"
 
@@ -135,6 +139,11 @@ class ExchangeAdapter(ABC):
     async def place_order(self, symbol: str, side: Side, quantity: Decimal, *, client_order_id: str,
                           price: Decimal | None = None, reduce_only: bool = False) -> OrderState:
         raise ExchangeNotSupported("order placement is Phase 8")
+
+    def is_order_final(self, order: OrderState) -> bool:
+        """Known terminal state, not merely a successful HTTP acknowledgement."""
+        from app.domain.market import OrderStatus
+        return order.status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED)
 
     async def cancel_order(self, symbol: str, *, order_id: str | None = None,
                            client_order_id: str | None = None) -> OrderState:

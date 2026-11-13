@@ -88,7 +88,9 @@ def test_due_pick_is_fetched_even_if_coin_disappeared_from_summary():
     run(r.scanner.scan_all(["ALL"]))
     assert {q[0] for q in db.requests} == {"BTC"}
     assert r.repo.selection_track_record()
-    assert all(row["kind"] == "out_of_sample_hourly_estimate" for row in r.repo.selection_track_record())
+    # The assessment's kind no longer overwrites the pick's list, which the dashboard filters on (audit 2026-11-13).
+    assert all(row["score_kind"] == "out_of_sample_hourly_estimate" for row in r.repo.selection_track_record())
+    assert {row["kind"] for row in r.repo.selection_track_record()} <= {"overall", "tradable"}
 
 
 def test_permanently_incompatible_pick_is_replaced_within_the_same_batch():

@@ -266,10 +266,9 @@ def simulate_pair(
                     for leg in fees:
                         fees[leg] += sold * avg * leg_cost[leg]
                     basis_usd, qty = avg * target, target
-            if rules is not None:
-                # No fill at time t can benefit from (or suffer) an intrabar move BEFORE time t.
-                open_at(t, elapsed)
-        if rules is not None and exit_start is None and slices_done >= n and elapsed >= entry_hours:
+        # Match the forward engine: decay is monitored DURING entry, and a confirmed stop prevents
+        # the next entry slice. Waiting until the entire six-hour plan finished overstated replay income.
+        if rules is not None and exit_start is None:
             now_edge = (short_rates[t] - long_rates[t]) / 100
             if now_edge <= rules.normal_exit_floor_per_hour:
                 below_since = below_since or t
@@ -279,6 +278,9 @@ def simulate_pair(
                 below_since = None
             if exit_start is None and elapsed >= rules.max_hold_hours:
                 begin_exit(t, "normal", "max_hold", rules.normal_exit_hours)
+        if rules is not None and k > 0:
+            # No fill at time t can benefit from an intrabar move BEFORE time t, or bypass a stop at t.
+            open_at(t, elapsed)
         net = income - entry_paid
         if exit_start is not None and exposure(t) <= 0:  # the exit finished: pay its costs and stop
             closed_at = t

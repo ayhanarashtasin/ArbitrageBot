@@ -6,6 +6,7 @@ No AI and no Zero Delta signal can approve an entry on its own: every check here
 data, and a disagreement with Zero Delta blocks the trade (ZERO_DELTA_EXCHANGE_MISMATCH).
 """
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -14,6 +15,8 @@ from enum import StrEnum
 from app.core.trading_config import ResolvedParams
 from app.domain.market import FundingInfo, InstrumentMeta, OrderBook, Side, utcnow
 from app.market_data.volatility import VolScore, entry_allowed
+from app.execution.twap import make_lot_entry_plan
+from app.strategy.economics import CashflowForecast, forecast_cashflows, supported_horizon_hours
 from app.strategy.executable import (
     VwapResult,
     leg_price_gap_pct,
@@ -21,7 +24,6 @@ from app.strategy.executable import (
     depth_notional,
     equal_quantity,
     entry_spread,
-    expected_net_edge_bps,
     spread_rule,
     vwap_for_notional,
 )
@@ -113,7 +115,7 @@ def zero_delta_mismatch(
                     reference = rate / leg.funding_interval_hours
                     reference_kind = "settled"
             elif leg.funding_kind == "predicted" and leg.funding_as_of:
-                def same_period(info):
+                def same_period(info, leg=leg):
                     end = info.next_funding_time
                     if end is None or info.interval_hours != leg.funding_interval_hours:
                         return False
@@ -149,6 +151,79 @@ def zero_delta_mismatch(
             f"|zd-estimate|={_fmt(diff)} |zd-settled|={_fmt(diff_settled)} per hour", f"<= {tolerance_per_hour}",
             "mismatch"))
     return checks
+
+
+def entry_economics(
+    pair: PairAnalytics, long: LegData, short: LegData, params: ResolvedParams, *, now: datetime,
+    entries: tuple[tuple[datetime, Decimal], ...] | None = None, exit_start: datetime | None = None,
+) -> tuple[CashflowForecast, dict[str, str]]:
+    """Shared admission/incremental-slice estimate. Never extend the original deadline after a wait."""
+    horizon = supported_horizon_hours(pair.stats, params.expected_hold_hours, params.max_hold_hours)
+    net_h = short.funding.rate_per_hour - long.funding.rate_per_hour
+    conservative = min(net_h, pair.stats.mean / 100, pair.stats.median / 100) if pair.stats else net_h
+    metrics = {"forecast_model": "settlement_twap_v1", "expected_hold_hours": str(params.expected_hold_hours),
+               "conservative_net_funding_per_hour": str(conservative),
+               "income_assumption": "estimated venue settlement cashflows on scheduled equal-base TWAP exposure; "
+                                    "historical positive-run horizon cap; future rates, intervals and exit books may change"}
+    if horizon is None:
+        return CashflowForecast(False, "funding_persistence_unavailable"), metrics
+    historical_run = pair.stats.median_positive_edge_streak_hours
+    if historical_run is None:
+        historical_run = D(max(0, pair.stats.longest_positive_edge_streak - 1))
+    exit_start = exit_start or now + timedelta(seconds=float(horizon * 3600))
+    metrics.update(forecast_horizon_hours=str(max(D(0), D(str((exit_start - now).total_seconds())) / 3600)),
+                   forecast_exit_start=exit_start.isoformat(),
+                   historical_positive_run_hours=str(historical_run),
+                   forecast_horizon_cap_hours=str(horizon),
+                   long_taker_fee=str(long.taker_fee), short_taker_fee=str(short.taker_fee),
+                   fees_verified=str(long.fee_verified and short.fee_verified))
+    if entries is None:
+        ref = max(p for p in (long.book.best_bid, long.book.best_ask, short.book.best_bid, short.book.best_ask) if p)
+        try:
+            plan = make_lot_entry_plan(params.target_notional_per_leg_usd, params.twap_max_child_notional_usd,
+                params.twap_entry_duration_minutes, now,
+                lot=common_lot(long.meta.qty_step, short.meta.qty_step), price=ref)
+        except ValueError:
+            return CashflowForecast(False, "equal_quantity_plan_unavailable"), metrics
+        entries = tuple((plan.due_time(i), plan.qty_for(i)) for i in range(plan.slices))
+    forecast = forecast_cashflows(now=now, entries=entries, exit_start=exit_start,
+        exit_minutes=params.normal_exit_duration_minutes, child_cap=params.twap_max_child_notional_usd,
+        long_book=long.book, short_book=short.book, long_funding=long.funding, short_funding=short.funding,
+        long_fee=long.taker_fee, short_fee=short.taker_fee, conservative_edge_per_hour=conservative)
+    metrics.update(forecast_status="available" if forecast.available else "unavailable", forecast_reason=forecast.reason)
+    if not forecast.available:
+        return forecast, metrics
+    metrics.update({
+        "expected_net_edge_bps": str(forecast.net_bps),
+        "expected_funding_income_bps": str(forecast.bps(forecast.funding)),
+        "round_trip_cost_bps": str(forecast.bps(forecast.costs)),
+        "entry_fees_bps": str(forecast.bps(forecast.entry_fees)),
+        "exit_fees_bps": str(forecast.bps(forecast.exit_fees)),
+        "adverse_spread_bps": str(forecast.bps(forecast.adverse_basis)),
+        "entry_slippage_bps": str(forecast.bps(forecast.entry_friction)),
+        "exit_slippage_estimate_bps": str(forecast.bps(forecast.exit_friction)),
+        "breakeven_hours": str(forecast.bps(forecast.costs) / (conservative * D(10_000)))
+            if conservative > 0 else "unreachable",
+        "settlement_breakeven_hours": str(forecast.settlement_breakeven_hours)
+            if forecast.settlement_breakeven_hours is not None else "unreachable",
+        "forecast_notional_usd": str(forecast.notional),
+        "forecast_net_usd": str(forecast.net), "forecast_funding_usd": str(forecast.funding),
+        "forecast_equivalent_position_hours": str(forecast.equivalent_hours),
+        "forecast_equivalent_target_hours": str(forecast.equivalent_hours * forecast.notional
+                                                 / params.target_notional_per_leg_usd),
+        "forecast_settlement_count": str(len(forecast.events)),
+        "forecast_long_funding_usd": str(sum((e["payment"] for e in forecast.events if e["leg"] == "long"), D(0))),
+        "forecast_short_funding_usd": str(sum((e["payment"] for e in forecast.events if e["leg"] == "short"), D(0))),
+        "forecast_entry_schedule": json.dumps([(t.isoformat(), str(q)) for t, q in entries]),
+        "forecast_quotes": json.dumps({k: str(v) for k, v in forecast.quotes.items()}),
+        "long_direct_rate_per_interval": str(long.funding.funding_rate),
+        "short_direct_rate_per_interval": str(short.funding.funding_rate),
+        "long_next_funding_time": long.funding.next_funding_time.isoformat(),
+        "short_next_funding_time": short.funding.next_funding_time.isoformat(),
+        "long_funding_interval_hours": str(long.funding.interval_hours),
+        "short_funding_interval_hours": str(short.funding.interval_hours),
+    })
+    return forecast, metrics
 
 
 def evaluate_entry(
@@ -247,21 +322,15 @@ def evaluate_entry(
         add("fees_verified", long.fee_verified and short.fee_verified,
             f"long={long.fee_verified} short={short.fee_verified}", "both True")
 
-    # 5. Net edge after fees and slippage (fees are configured assumptions until verified: Phase 8)
-    conservative_h = min(net_h, pair.stats.mean / 100) if pair.stats else net_h  # ZD stats are percent per hour
-    net_edge = expected_net_edge_bps(
-        net_funding_per_hour=conservative_h,
-        hold_hours=params.expected_hold_hours,
-        entry_fee_fraction_each_leg=(long.taker_fee, short.taker_fee),
-        exit_fee_fraction_each_leg=(long.taker_fee, short.taker_fee),
-        negative_spread_cost=neg_cost,
-        slippage_bps_entry=(lv.slippage_bps or D(0), sv.slippage_bps or D(0)),
-        slippage_bps_exit_estimate=(lv.slippage_bps or D(0), sv.slippage_bps or D(0)),
-    )
-    add("expected_net_edge", net_edge >= params.min_expected_net_edge_bps,
-         f"{net_edge:.2f}bps", f">= {params.min_expected_net_edge_bps}bps")
-    income_bps = conservative_h * params.expected_hold_hours * D(10_000)
-    cost_bps = income_bps - net_edge
+    # 5. Only scheduled settlement cashflows can pay costs. No full-size 72-hour annuity is assumed.
+    forecast, economics = entry_economics(pair, long, short, params, now=now)
+    metrics.update(economics)
+    add("profit_forecast_available", forecast.available, forecast.reason or "available",
+        "funding clocks, persistence evidence and executable entry/exit books available", "wait")
+    add("expected_net_edge", forecast.available and forecast.notional > 0 and forecast.net > 0
+        and forecast.net_bps >= params.min_expected_net_edge_bps,
+        f"{forecast.net_bps:.2f}bps" if forecast.available else "unavailable",
+        f">= {params.min_expected_net_edge_bps}bps and positive estimated net income")
 
     # 6. Volatility filter (LOCKED, 60): a failure means WAIT, not reject
     if vol is None or not vol.available:
@@ -276,17 +345,6 @@ def evaluate_entry(
         "entry_spread_pct": _fmt(spread * 100), "negative_spread_cost_pct": _fmt(neg_cost * 100),
         "expected_net_funding_8h_median": _fmt(expected_median_funding),
         "median_net_funding_per_hour_7d": _fmt(median_net_h), "net_funding_per_hour": _fmt(net_h),
-        "expected_net_edge_bps": f"{net_edge:.4f}",
-        "conservative_net_funding_per_hour": str(conservative_h),
-        "expected_hold_hours": str(params.expected_hold_hours),
-        "expected_funding_income_bps": str(income_bps), "round_trip_cost_bps": str(cost_bps),
-        "breakeven_hours": str(cost_bps / (conservative_h * D(10_000))) if conservative_h > 0 else "unreachable",
-        "entry_fees_bps": str((long.taker_fee + short.taker_fee) * D(10_000)),
-        "exit_fees_bps": str((long.taker_fee + short.taker_fee) * D(10_000)),
-        "adverse_spread_bps": str(neg_cost * D(10_000)),
-        "entry_slippage_bps": str((lv.slippage_bps or D(0)) + (sv.slippage_bps or D(0))),
-        "exit_slippage_estimate_bps": str((lv.slippage_bps or D(0)) + (sv.slippage_bps or D(0))),
-        "income_assumption": "constant conservative hourly edge at full target size; entry waits and early exits reduce earnings",
         "long_taker_fee": str(long.taker_fee), "short_taker_fee": str(short.taker_fee),
         "fees_verified": str(long.fee_verified and short.fee_verified),
         "long_slippage_bps": _fmt(lv.slippage_bps, 4), "short_slippage_bps": _fmt(sv.slippage_bps, 4),

@@ -166,6 +166,21 @@ class Selection(Base):
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class SelectionScore(Base):
+    """The week-later assessment of one saved pick, kept apart from its large frozen selection row.
+
+    Audit 2026-11-13 (C1): finding the picks that were due for scoring parsed every saved selection's JSON (about
+    290 KB each) with JSON_EXTRACT on the event loop, freezing all trade management for 2-4.6 minutes every hour.
+    With this table the lookup is an indexed join and never reads a selection's JSON.
+    """
+
+    __tablename__ = "selection_scores"
+    selection_id: Mapped[int] = mapped_column(ForeignKey("selections.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16))  # scored | unavailable
+    scored_at: Mapped[datetime] = _ts(index=True)
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
 class Trade(Base):
     __tablename__ = "trades"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)

@@ -2699,3 +2699,32 @@ timestamps and hour intervals on BTC Binance/Bybit/Hyperliquid. Raw samples arri
 the analysis cutoff is the preceding completed hour at the next :05. Original source timestamps control freshness.
 Null next-funding timestamps are resolved for comparison using actual direct-venue clocks/history, not guessed offsets.
 Binance/Hyperliquid had 337 points; Bybit's missing hour remained a strict rejection. No global refresh watermark exists.
+
+---
+
+# 79. LOSS-ANALYSIS REMEDIATION (2026-10-21)
+
+The user requested fixes following the paper fee-churn investigation and an `architecture.md` of the implemented bot.
+The locked strategy requirements above remain unchanged; no live enablement, production restart, or P&L rewrite is implied.
+
+- Replace the full-size constant-income admission estimate with venue-clock settlement projections on equal-base TWAP
+  exposure and normal-exit reductions. `EXPECTED_HOLD_HOURS` is a ceiling, additionally bounded by the historical median
+  positive-edge run duration and the configured maximum hold. Gaps break runs; an isolated positive observation proves
+  no positive-duration interval. This is a conservative profitability estimate, not a new exit trigger or a forecast guarantee.
+- Retain mean/median selection choices and the locked eight-hour median spread rule. Limit estimated funding edge to
+  the lower of current, seven-day mean and median; account for entry/exit fees, executable bid/ask/depth friction and
+  adverse mid-basis without charging the same crossing twice. Future interval/rate and exit-book assumptions are labelled.
+- Rerun profitability for incremental profit-gated entry slices. Do not charge sunk costs to a new slice or renew the
+  original forecast deadline after waits/restarts. Market-safety gates still apply to shadow research; its explicit
+  profitability override remains paper-only. Legacy missing evidence blocks additional profit-gated exposure, not risk management.
+- Keep shadow research separate from the primary strategy headline and curve. Preserve explicitly labelled combined
+  API history. Count negative P&L as a loss; distinguish breakeven and no-fill records. Show incomplete valuations and
+  optional immediate-close cost estimates honestly; never retroactively alter saved realized P&L.
+- Provide user-configured UTC daily realized-net-loss, consecutive-loss and same-asset loss-cooldown entry guards.
+  No dollar budget, loss count or cooldown is invented in paper mode. Live startup requires explicit choices.
+  Guards are group/mode isolated, survive restart through ledger evidence, and cannot block protective exits.
+  Authenticated, audited acknowledgement may reset their observation baseline; it never releases the kill switch.
+- Persist the funding-edge decay confirmation timer; align hourly research's early-entry decay behavior with the engine
+  while retaining all stated historical simulation limitations. Logs identify trades and use explicit UTC.
+- Reuse existing JSON context/audit/KV fields: no schema migration or historical trade deletion is required. Document
+  implementation boundaries, unresolved external facts and operation in `architecture.md`.

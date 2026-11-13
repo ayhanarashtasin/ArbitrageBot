@@ -14,6 +14,7 @@ dependencies = [
     "sqlalchemy>=2.0",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "python-dotenv>=1.0",  # app/tools/admin.py edits .env (was only a transitive dependency)
 ]
 
 [project.optional-dependencies]

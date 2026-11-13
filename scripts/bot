@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# ArbitrageBot management CLI: start | stop | restart | status | logs | dashboard | tunnel | share | pause | resume | observe
+
+DIR="/root/ArbitrageBot"
+SERVICE="arbitrage-bot.service"
+TUNNEL_SERVICE="arbitrage-bot-cloudflare.service"
+LOG_FILE="$DIR/logs/bot.log"
+TUNNEL_LOG="$DIR/logs/cloudflared.log"
+API_URL="http://127.0.0.1:8000"
+
+# Colors
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+is_running() {
+    systemctl is-active --quiet "$SERVICE"
+}
+
+is_tunnel_running() {
+    systemctl is-active --quiet "$TUNNEL_SERVICE"
+}
+
+current_link() {
+    # Only a configured named tunnel that is actually running has a public address. Quick-tunnel URLs found in old
+    # logs are dead (run-tunnel.sh refuses quick tunnels), so they are never shown (audit 2026-11-13, M5).
+    is_tunnel_running || return 0
+    local named_url
+    named_url=$(grep -E "^PUBLIC_DASHBOARD_URL=" "$DIR/.env" 2>/dev/null | cut -d'=' -f2- | tr -d "'\"")
+    if [ -n "$named_url" ]; then
+        echo "$named_url"
+    fi
+}
+
+cmd_start() {
+    echo -e "${CYAN}==> Starting ArbitrageBot & Cloudflare tunnel...${NC}"
+    if is_running; then
+        echo -e "${YELLOW}ArbitrageBot is already running.${NC}"
+        cmd_status
+        return 0
+    fi
+
+    # Never unlink the OS lock: a manually launched bot may still own the original inode.
+    systemctl start "$SERVICE"
+    systemctl start "$TUNNEL_SERVICE" 2>/dev/null || true
+    sleep 3
+
+    if is_running; then
+        echo -e "${GREEN}${BOLD}✓ ArbitrageBot & Cloudflare Tunnel started successfully!${NC}"
+        echo ""
+        cmd_status
+    else
+        echo -e "${RED}${BOLD}✗ Failed to start ArbitrageBot.${NC}"
+        echo -e "${YELLOW}Recent service logs:${NC}"
+        journalctl -u "$SERVICE" -n 12 --no-pager
+        exit 1
+    fi
+}
+
+cmd_stop() {
+    echo -e "${CYAN}==> Stopping ArbitrageBot & Cloudflare tunnel...${NC}"
+    systemctl stop "$TUNNEL_SERVICE" 2>/dev/null || true
+    if ! is_running; then
+        echo -e "${YELLOW}ArbitrageBot is not running.${NC}"
+        return 0
+    fi
+
+    systemctl stop "$SERVICE"
+    for i in {1..20}; do
+        if ! is_running; then
+            break
+        fi
+        sleep 0.5
+    done
+
+    if ! is_running; then
+        echo -e "${GREEN}${BOLD}✓ ArbitrageBot & Cloudflare Tunnel stopped.${NC}"
+    else
+        echo -e "${RED}${BOLD}✗ Still stopping... attempting force stop.${NC}"
+        systemctl kill -s SIGKILL "$SERVICE"
+        echo -e "${YELLOW}Killed.${NC}"
+    fi
+}
+
+cmd_restart() {
+    echo -e "${CYAN}==> Restarting ArbitrageBot & Cloudflare tunnel...${NC}"
+    cmd_stop
+    sleep 1
+    cmd_start
+}
+
+cmd_status() {
+    echo -e "${BOLD}┌────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${BOLD}│                  ArbitrageBot Status                   │${NC}"
+    echo -e "${BOLD}└────────────────────────────────────────────────────────┘${NC}"
+    if is_running; then
+        local pid
+        pid=$(systemctl show -p MainPID --value "$SERVICE")
+        local uptime
+        uptime=$(ps -o etime= -p "$pid" 2>/dev/null | xargs || echo "recently")
+        echo -e " Service:      ${GREEN}${BOLD}● RUNNING${NC} (PID: ${pid}, Uptime: ${uptime})"
+
+        local health
+        health=$(curl -s --max-time 3 "$API_URL/health" 2>/dev/null)
+        if [ -n "$health" ]; then
+            local mode
+            mode=$(echo "$health" | grep -o '"run_mode":"[^"]*"' | cut -d':' -f2 | tr -d '"')
+            local trades
+            trades=$(echo "$health" | grep -o '[0-9]* active trades' || echo "0 active trades")
+            echo -e " API:          ${GREEN}${BOLD}ONLINE${NC} at ${CYAN}$API_URL${NC}"
+            echo -e " Mode:         ${BOLD}${mode:-unknown}${NC}"
+            if echo "$health" | "$DIR/.venv/bin/python" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ok") is True else 1)' 2>/dev/null; then
+                echo -e " Engine:       ${GREEN}Healthy${NC} (${trades})"
+            else
+                echo -e " Engine:       ${RED}UNHEALTHY${NC} (inspect /health)"
+            fi
+        else
+            echo -e " API:          ${YELLOW}Connecting / Starting up...${NC}"
+        fi
+
+        if is_tunnel_running; then
+            local link
+            link="$(current_link)"
+            if [ -n "$link" ]; then
+                echo -e " Cloudflare:   ${GREEN}${BOLD}● ONLINE${NC} -> ${CYAN}${BOLD}${link}/dashboard${NC}"
+            else
+                echo -e " Cloudflare:   ${GREEN}${BOLD}● RUNNING${NC} (fetching public address...)"
+            fi
+        else
+            echo -e " Cloudflare:   ${YELLOW}○ No public tunnel${NC} (needs a named tunnel + Cloudflare Access; 'arbbot dashboard' for SSH)"
+        fi
+    else
+        echo -e " Service:      ${RED}${BOLD}○ STOPPED${NC}"
+        if is_tunnel_running; then
+            echo -e " Cloudflare:   ${YELLOW}● Tunnel Online (waiting for bot)${NC}"
+        else
+            echo -e " Cloudflare:   ${RED}${BOLD}○ STOPPED${NC}"
+        fi
+    fi
+
+    echo ""
+    echo -e "${BOLD}Recent log activity:${NC}"
+    if [ -f "$LOG_FILE" ]; then
+        tail -n 5 "$LOG_FILE" | while IFS= read -r line; do
+            echo -e "  ${DIM}${line}${NC}"
+        done
+    else
+        echo -e "  ${DIM}No logs yet.${NC}"
+    fi
+    echo ""
+}
+
+cmd_logs() {
+    if [ "$1" = "-f" ] || [ "$1" = "--follow" ]; then
+        echo -e "${CYAN}Streaming live logs from $LOG_FILE (Press Ctrl+C to exit):${NC}"
+        tail -f "$LOG_FILE"
+    else
+        local lines="${1:-30}"
+        echo -e "${CYAN}Last ${lines} lines from $LOG_FILE:${NC}"
+        tail -n "$lines" "$LOG_FILE"
+    fi
+}
+
+cmd_tunnel() {
+    local subcmd="${1:-status}"
+    case "$subcmd" in
+        start)
+            echo -e "${CYAN}==> Starting Cloudflare tunnel...${NC}"
+            systemctl start "$TUNNEL_SERVICE"
+            sleep 4
+            if is_tunnel_running; then
+                echo -e "${GREEN}${BOLD}✓ Cloudflare Tunnel active!${NC}"
+                cmd_share
+            else
+                echo -e "${RED}${BOLD}✗ Failed to start Cloudflare Tunnel.${NC}"
+                journalctl -u "$TUNNEL_SERVICE" -n 10 --no-pager
+            fi
+            ;;
+        stop)
+            echo -e "${CYAN}==> Stopping Cloudflare tunnel...${NC}"
+            systemctl stop "$TUNNEL_SERVICE"
+            echo -e "${GREEN}✓ Cloudflare Tunnel stopped.${NC}"
+            ;;
+        restart)
+            echo -e "${CYAN}==> Restarting Cloudflare tunnel...${NC}"
+            systemctl restart "$TUNNEL_SERVICE"
+            sleep 4
+            if is_tunnel_running; then
+                echo -e "${GREEN}${BOLD}✓ Cloudflare Tunnel restarted!${NC}"
+                cmd_share
+            fi
+            ;;
+        logs)
+            if [ -f "$TUNNEL_LOG" ]; then
+                tail -n 40 -f "$TUNNEL_LOG"
+            else
+                echo "No tunnel log found at $TUNNEL_LOG"
+            fi
+            ;;
+        status)
+            if is_tunnel_running; then
+                echo -e "Cloudflare Tunnel: ${GREEN}${BOLD}● RUNNING${NC}"
+                cmd_share
+            else
+                echo -e "Cloudflare Tunnel: ${RED}${BOLD}○ STOPPED${NC}"
+                echo -e "Run ${CYAN}arbbot tunnel start${NC} to start it."
+            fi
+            ;;
+        *)
+            echo -e "Usage: arbbot tunnel [status|start|stop|restart|logs]"
+            ;;
+    esac
+}
+
+cmd_share() {
+    local link
+    link="$(current_link)"
+    echo -e "${BOLD}==============================================================${NC}"
+    echo -e "${BOLD}          ArbitrageBot Cloudflare Dashboard Link              ${NC}"
+    echo -e "${BOLD}==============================================================${NC}"
+    if [ -n "$link" ]; then
+        echo -e "Public HTTPS URL for sharing with others:"
+        echo -e "  ${GREEN}${BOLD}${link}/dashboard${NC}"
+        echo ""
+        echo -e "Public API Health Check:"
+        echo -e "  ${CYAN}${link}/health${NC}"
+    else
+        echo -e "${YELLOW}No public link: the tunnel runs only with a named Cloudflare tunnel protected by Cloudflare Access${NC}"
+        echo -e "${YELLOW}(CLOUDFLARE_TUNNEL_TOKEN, PUBLIC_DASHBOARD_URL, CLOUDFLARE_ACCESS_PROTECTED=true in .env).${NC}"
+        echo -e "  Private access instead: ${CYAN}arbbot dashboard${NC} (SSH tunnel)"
+    fi
+    echo -e "${BOLD}==============================================================${NC}"
+}
+
+cmd_dashboard() {
+    local link
+    link="$(current_link)"
+    echo -e "${BOLD}==============================================================${NC}"
+    echo -e "${BOLD}                   ArbitrageBot Dashboard                     ${NC}"
+    echo -e "${BOLD}==============================================================${NC}"
+    if [ -n "$link" ]; then
+        echo -e "1. ${BOLD}Public Cloudflare Link (Direct browser access anywhere):${NC}"
+        echo -e "   ${GREEN}${BOLD}${link}/dashboard${NC}"
+        echo ""
+    fi
+    echo -e "2. ${BOLD}Local VPS URL:${NC}"
+    echo -e "   ${CYAN}http://127.0.0.1:8000/dashboard${NC}"
+    echo ""
+    echo -e "3. ${BOLD}Private SSH Tunnel (Alternative):${NC}"
+    local ip
+    ip=$(hostname -I 2>/dev/null | awk '{print $1}')  # local lookup: no third-party service is called
+    ip=${ip:-<YOUR_VPS_IP>}
+    echo -e "   Run on your PC: ${CYAN}ssh -N -L 8000:127.0.0.1:8000 root@${ip}${NC}"
+    echo -e "   Then open:      ${CYAN}http://localhost:8000/dashboard${NC}"
+    echo -e "${BOLD}==============================================================${NC}"
+}
+
+admin_action() {
+    # The token is read from .env by the Python tool: it never appears on a command line (visible in `ps`).
+    (cd "$DIR" && "$DIR/.venv/bin/python" -m app.tools.admin "$1" --actor cli --reason "$2")
+}
+
+cmd_pause() {
+    echo -e "${CYAN}==> Pausing new trade entries...${NC}"
+    if res=$(admin_action pause "manual pause") && echo "$res" | grep -q '"pause_new_entries": true'; then
+        echo -e "${GREEN}${BOLD}✓ New entries paused.${NC} (Existing open positions continue to be monitored)"
+    else
+        echo -e "${RED}${BOLD}✗ Request failed: ${res}${NC}"
+        return 1
+    fi
+}
+
+cmd_resume() {
+    echo -e "${CYAN}==> Resuming trade entries...${NC}"
+    if res=$(admin_action resume "manual resume") && echo "$res" | grep -q '"pause_new_entries": false'; then
+        echo -e "${GREEN}${BOLD}✓ Trade entries resumed.${NC}"
+    else
+        echo -e "${RED}${BOLD}✗ Request failed: ${res}${NC}"
+        return 1
+    fi
+}
+
+cmd_observe() {
+    echo -e "${CYAN}Taking snapshot observation...${NC}"
+    "$DIR/.venv/bin/python" -m app.tools.observe --hours 0
+}
+
+usage() {
+    echo -e "${BOLD}ArbitrageBot Command-Line Tool${NC}"
+    echo ""
+    echo -e "Usage: ${CYAN}arbbot${NC} <command> [options]"
+    echo -e "   or: ${CYAN}arb${NC} <command>"
+    echo ""
+    echo -e "Bot Commands:"
+    echo -e "  ${GREEN}start${NC}       Start the bot background service & Cloudflare tunnel"
+    echo -e "  ${RED}stop${NC}        Stop the bot service & tunnel cleanly"
+    echo -e "  ${YELLOW}restart${NC}     Restart both services"
+    echo -e "  ${CYAN}status${NC}      View current running state, health, Cloudflare URL & logs"
+    echo -e "  ${CYAN}logs${NC} [-f]   View recent logs (or stream live with -f)"
+    echo -e "  ${CYAN}dashboard${NC}  Display Cloudflare & local dashboard URLs"
+    echo -e "  ${CYAN}share${NC}      Get the Cloudflare link to share with others"
+    echo -e "  ${CYAN}tunnel${NC}     Manage Cloudflare tunnel: [status|start|stop|restart|logs]"
+    echo -e "  ${CYAN}observe${NC}    Run a one-shot paper ledger and risk audit"
+    echo -e "  ${CYAN}pause${NC}      Pause new trade entries (admin kill-switch)"
+    echo -e "  ${CYAN}resume${NC}     Resume trade entries"
+    echo ""
+}
+
+case "${1:-}" in
+    start)
+        cmd_start
+        ;;
+    stop)
+        cmd_stop
+        ;;
+    restart)
+        cmd_restart
+        ;;
+    status)
+        cmd_status
+        ;;
+    logs|log)
+        shift
+        cmd_logs "$@"
+        ;;
+    dashboard|dash|ui)
+        cmd_dashboard
+        ;;
+    share|link|url)
+        cmd_share
+        ;;
+    tunnel)
+        shift
+        cmd_tunnel "$@"
+        ;;
+    pause)
+        cmd_pause
+        ;;
+    resume)
+        cmd_resume
+        ;;
+    observe)
+        cmd_observe
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        if [ -z "${1:-}" ]; then
+            cmd_status
+            echo ""
+            usage
+        else
+            echo -e "${RED}Unknown command: $1${NC}"
+            echo ""
+            usage
+            exit 1
+        fi
+        ;;
+esac

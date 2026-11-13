@@ -24,7 +24,7 @@ from pathlib import Path
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+FORMAT = "%(asctime)sZ %(levelname)s %(name)s: %(message)s"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 # Loggers whose records go to http.log instead of bot.log, and never to the console below WARNING.
@@ -88,7 +88,11 @@ class _NotHttp(logging.Filter):
         return not record.name.startswith(HTTP_LOGGERS)
 
 
-class _MaskedFormatter(logging.Formatter):
+class UTCFormatter(logging.Formatter):
+    converter = time.gmtime
+
+
+class _MaskedFormatter(UTCFormatter):
     def format(self, record: logging.LogRecord) -> str:
         return mask_secrets(super().format(record))
 
@@ -150,7 +154,7 @@ def configure_logging(settings: LogSettings | None = None) -> Path | None:
             root.removeHandler(old)
 
     console = logging.StreamHandler(sys.stderr)
-    console.setFormatter(logging.Formatter(FORMAT))
+    console.setFormatter(UTCFormatter(FORMAT))
     console.addFilter(_Console(console_level))
     try:  # a coin name such as 牛来 must not turn into a "Logging error" block on a narrow console encoding
         sys.stderr.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]

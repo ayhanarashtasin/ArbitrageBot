@@ -34,6 +34,20 @@ def test_page_is_served_and_is_self_contained():
     assert "http://" not in html.replace("http://127", "") and "https://" not in html  # no external resources
     assert "<script src" not in html and "<link" not in html
     assert c.get("/").json()["links"]["dashboard"] == "/dashboard"
+    assert 'p.strategy_summary || p.summary' not in html
+    assert "Profit-gated headline and curve await an approved restart" in html
+
+
+def test_settings_distinguishes_utc_database_schedule_and_explains_missing_funding_evidence():
+    c, _ = make(Rig())
+    html = c.get("/dashboard").text
+    assert 'kv("Discovery schedule", discoverySchedule(o))' in html
+    assert 'o.data_source === "postgres" ? `Hourly at :' in html
+    assert 'o.discovery_refresh_minute ?? 5' in html
+    assert 'after the last sweep ends' in html
+    assert 'kv("Sweep repeats"' not in html
+    assert 'long_funding_reference_available: "Long funding cross-check evidence unavailable"' in html
+    assert 'short_funding_reference_available: "Short funding cross-check evidence unavailable"' in html
 
 
 def test_overview_before_any_scan():

@@ -91,6 +91,7 @@ class LiveVenue(ExchangeAdapter):
         # True for a leg rebuilt after a restart: an order may have reached the venue just before the crash without
         # being recorded, so every client order id is looked up on the venue before it is sent (never sent twice).
         self.restored = False
+        self.entry_permitted = lambda: True  # wired to the kill switch by the engine
 
     # ---- market data: the public adapter ----------------------------------------------------------
     async def get_server_time(self):
@@ -221,7 +222,7 @@ class LiveVenue(ExchangeAdapter):
     def _agrees(self, venue_qty: Decimal, ledger_qty: Decimal) -> bool:
         return abs(venue_qty - ledger_qty) < self.meta.qty_step / 2
 
-    async def get_account_equity(self) -> AccountState:
+    async def get_account_equity(self, *, book: OrderBook | None = None) -> AccountState:
         pos = await self.get_position(self.meta.symbol)
         venue_qty = pos.quantity if pos else D(0)
         qty, entry, realised = self._replay()
@@ -237,15 +238,21 @@ class LiveVenue(ExchangeAdapter):
                     f"({qty}); was the symbol traded outside the bot?")
         unrealised = D(0)
         if qty != 0:
-            mark = self._marks.get(self.meta.symbol) or (pos.mark_price if pos else None)
-            if mark is None:
-                await self.get_order_book(self.meta.symbol)
-                mark = self._marks[self.meta.symbol]
+            # Never prefer a previous cycle's cached price over a freshly read position/book.
+            book = book or await self.get_order_book(self.meta.symbol)
+            if (book.symbol != self.meta.symbol or book.venue != self.name
+                    or not book.best_bid or not book.best_ask):
+                raise ExchangeRequestError(f"{self.name}: invalid equity valuation book")
+            mark = (book.best_bid + book.best_ask) / 2
             unrealised = qty * (mark - entry)
         equity = self.budget + realised + unrealised - self.total_fees() + self.total_funding()
         account = await self._private.account()
         return AccountState(venue=self.name, equity_usd=equity, available_margin_usd=account.available_usd,
-                            margin_utilization=account.margin_ratio, received_at=self._clock.now())
+                             margin_utilization=account.margin_ratio, received_at=self._clock.now())
+
+    async def get_account_snapshot(self, symbol: str, book: OrderBook) -> tuple[AccountState, PositionState | None]:
+        account = await self.get_account_equity(book=book)
+        return account, await self.get_position(symbol)
 
     async def get_available_balance(self) -> Decimal:
         return (await self._private.account()).available_usd
@@ -254,10 +261,17 @@ class LiveVenue(ExchangeAdapter):
         await self._private.prepare_symbol(self.meta, leverage)
 
     # ---- orders ---------------------------------------------------------------------------------
+    def _order_fills(self, state: OrderState) -> list[PrivateFill]:
+        # A crash-discovered execution can be stored under venue-<order id> before its original
+        # client id is adopted. It is still the same execution, never a missing or a second fill.
+        if state.order_id:
+            return [f for fills in self._fills.values() for f in fills if f.order_id == state.order_id]
+        return self._fills.get(state.client_order_id, [])
+
     def _with_fills(self, state: OrderState) -> OrderState:
         """The venue's order state, with filled quantity, average price and fee taken from the ledger's executions
         when the ledger has them (the venue's own fee figure is not always in USD)."""
-        fills = self._fills.get(state.client_order_id, [])
+        fills = self._order_fills(state)
         if not fills:
             return state.model_copy(update={"fee_paid_usd": D(0)}) if state.filled_quantity == 0 else state
         qty = sum((f.quantity for f in fills), D(0))
@@ -267,8 +281,11 @@ class LiveVenue(ExchangeAdapter):
                                         "fee_paid_usd": fee})
 
     def _ledger_complete(self, state: OrderState) -> bool:
-        have = sum((f.quantity for f in self._fills.get(state.client_order_id, [])), D(0))
+        have = sum((f.quantity for f in self._order_fills(state)), D(0))
         return state.status in TERMINAL and have >= state.filled_quantity
+
+    def is_order_final(self, order: OrderState) -> bool:
+        return self._ledger_complete(order)
 
     async def place_order(self, symbol: str, side: Side, quantity: Decimal, *, client_order_id: str,
                           price: Decimal | None = None, reduce_only: bool = False) -> OrderState:
@@ -281,14 +298,17 @@ class LiveVenue(ExchangeAdapter):
             return await self.get_order(client_order_id=client_order_id)
         if self.restored:  # did this order reach the venue before the restart? Then adopt it, never send it again
             try:
-                state = await self._private.get_order(self.meta, client_order_id)
+                state = await self.get_order(client_order_id=client_order_id)
             except OrderNotFound:
                 pass
             else:
-                self._order_ids[client_order_id] = state.order_id or ""
-                return await self._settle(client_order_id)
+                return state  # includes the not-found grace period and execution ingestion
         self._refs[client_order_id] = self._marks.get(symbol)
         self._position_cache = None
+        # Restored-order lookup above may have waited while an operator paused/flattened.
+        if not reduce_only and not self.entry_permitted():
+            from app.exchanges.private.base import OrderRejected
+            raise OrderRejected(f"{self.name}: new exposure paused before submission")
         order_id = await self._private.place_market_order(self.meta, side, quantity, client_order_id=client_order_id,
                                                           reduce_only=reduce_only)
         self._order_ids[client_order_id] = order_id
@@ -313,6 +333,7 @@ class LiveVenue(ExchangeAdapter):
         if state is None:
             raise ExchangeRequestError(f"{self.name}: order {client_order_id} was accepted but cannot be read back")
         self._order_ids.setdefault(client_order_id, state.order_id or "")
+        state = state.model_copy(update={"client_order_id": client_order_id})
         await self._ingest(client_order_id, state.order_id)
         state = self._with_fills(state)
         if self._ledger_complete(state):
@@ -341,6 +362,7 @@ class LiveVenue(ExchangeAdapter):
                 waited += 1.0
         if state.order_id:
             self._order_ids[client_order_id] = state.order_id
+        state = state.model_copy(update={"client_order_id": client_order_id})
         await self._ingest(client_order_id, state.order_id)
         state = self._with_fills(state)
         if self._ledger_complete(state):
@@ -360,6 +382,10 @@ class LiveVenue(ExchangeAdapter):
                           received_at=self._clock.now())
 
     async def get_fills(self, symbol: str | None = None) -> list[LiveFill]:
+        # A partial acknowledgement is not final: collect subsequent executions even while holding.
+        for cid in list(self._order_ids):
+            if cid not in self._orders:
+                await self.get_order(client_order_id=cid)
         out = []
         for cid, fills in self._fills.items():
             if not fills:

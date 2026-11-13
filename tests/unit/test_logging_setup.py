@@ -53,6 +53,12 @@ def test_http_lines_go_to_http_log_only_and_the_console_stays_quiet(tmp_path, ca
     assert "candidate rejected" in bot and "order_book" not in bot and "/api/overview" not in bot
 
 
+def test_timestamp_is_explicit_utc_even_on_a_server_using_local_time():
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "event", (), None)
+    record.created, record.msecs = 0, 0
+    assert ls.UTCFormatter(ls.FORMAT).format(record).startswith("1970-01-01 00:00:00,000Z")
+
+
 def test_warnings_errors_and_milestone_alerts_reach_the_console_and_the_file(tmp_path, capsys):
     log_dir = configure(tmp_path)
     capsys.readouterr()

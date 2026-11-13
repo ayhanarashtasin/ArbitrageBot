@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from app.api import dashboard as dash
 from app.bootstrap import Runtime, build_runtime
 from app.core.instance_lock import InstanceLock
+from app.persistence.repository import DB_OUTAGE_ERRORS
 
 STATIC = Path(__file__).resolve().parent / "static"
 log = logging.getLogger(__name__)
@@ -157,7 +158,8 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
     def health():
         r = rt()
         return {"ok": r.health.all_ok, "run_mode": r.params.run_mode,
-                "live_trading_enabled": r.params.run_mode == "live", "components": r.health.snapshot()}
+                "live_trading_enabled": r.params.run_mode == "live", "version": getattr(r.runner, "version", None),
+                "components": r.health.snapshot()}
 
     @app.get("/state")
     def state():
@@ -167,12 +169,17 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
             "run_mode": r.params.run_mode,
             "kill_switch": {"pause_new_entries": r.kill.pause_new_entries, "emergency_flatten": r.kill.emergency_flatten},
             "new_trades_blocked": blocked,
+            "entry_guard_blocks": {"profit_gated": r.engine.admission_block("", shadow=False),
+                                    "shadow_research": r.engine.admission_block("", shadow=True)},
             "discovery": dict(r.scanner.discovery),
             "active_trades": r.engine.summary(),
             "last_scans": {a: {"pairs": s.pairs_found, "verified": s.verified, "opened": s.opened,
                                 "outcomes": s.outcomes, "note": s.note,
                                 "market_validation": s.market_validation} for a, s in r.scanner.last_report.items()},
             "paper_defaults_in_use": sorted(k for k, v in r.params.provenance.items() if v == "paper_default"),
+            "unconfigured_entry_guards": [k for k in ("max_daily_realized_loss_usd", "max_consecutive_losses",
+                                                       "loss_reentry_cooldown_minutes")
+                                           if getattr(r.params, k) is None],
         }
 
     @app.post("/admin/pause-new-entries", dependencies=[Depends(admin)])
@@ -197,5 +204,26 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
     def clear(body: AdminAction):
         rt().kill.clear_flatten(body.actor, body.reason)
         return {"emergency_flatten": False, "note": "new entries stay paused until resume-entries"}
+
+    @app.post("/admin/reset-loss-guards", dependencies=[Depends(admin)])
+    def reset_loss_guards(body: AdminAction):
+        # One real transaction, not buffered: a failed acknowledgement must never clear a guard later.
+        from app.persistence.models import AuditLog, KeyValue
+        r = rt()
+        value = {"at": r.clock.now().isoformat(), "actor": body.actor, "reason": body.reason}
+        key = "entry_loss_guard_reset:" + r.params.run_mode
+        try:
+            with r.repo.session() as session:
+                row = session.get(KeyValue, key)
+                if row is None:
+                    session.add(KeyValue(key=key, value=value, updated_at=r.clock.now()))
+                else:
+                    row.value, row.updated_at = value, r.clock.now()
+                session.add(AuditLog(kind="entry_loss_guard_reset", data={**value, "run_mode": r.params.run_mode},
+                                     recorded_at=r.clock.now()))
+        except DB_OUTAGE_ERRORS as exc:
+            raise HTTPException(503, "cannot acknowledge loss guards while the database is unavailable") from exc
+        return {"reset_at": value["at"], "run_mode": r.params.run_mode,
+                "note": "entry guard observation baseline reset; kill switch and all trading safety gates unchanged"}
 
     return app

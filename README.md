@@ -8,9 +8,12 @@ cheap and a short on the venue where it is high, so price moves cancel and the f
 > real API keys. Testnet is not implemented, and the bot refuses to start in that mode. `project.md` is the
 > authoritative specification; if this file and `project.md` disagree, `project.md` wins.
 
+See [architecture.md](architecture.md) for component boundaries, the profitability model, state transitions,
+restart behavior, configuration requirements, and remaining live-readiness limitations.
+
 ## The plan the bot follows
 
-1. **Identify.** Sweep every coin Zero Delta lists (about 430, most liquid first, a couple at a time with a pause after each request) and read every possible pair with its last 7 days of funding. A sweep takes several minutes and repeats 15 minutes after the last one ends. `SCAN_ASSETS` limits it to chosen coins and `EXCLUDE_ASSETS` skips some. `EXCLUDE_VENUES` keeps whole exchanges out (for example `BloFin`, which refuses some regions).
+1. **Identify.** Sweep every coin Zero Delta lists (about 430, most liquid first, a couple at a time with a pause after each request) and read every possible pair with its last 7 days of funding. With the PostgreSQL source (`ZERO_DELTA_SOURCE=postgres`) one sweep runs every hour, `ZERO_DELTA_REFRESH_MINUTE` past the hour, over a history-validated shortlist of `ZERO_DELTA_RESEARCH_PAIR_LIMIT` pairs; with the dash source a sweep reads every listed coin and repeats `SCAN_INTERVAL_SECONDS` (15 minutes) after the last one ends. `SCAN_ASSETS` limits it to chosen coins and `EXCLUDE_ASSETS` skips some. `EXCLUDE_VENUES` keeps whole exchanges out (for example `BloFin`, which refuses some regions).
 2. **Select.** Rank all pairs by their 7-day average funding edge and take the best `SELECTION_COUNT` (default 3), naming the
    exchange of each leg. Two lists are kept: the best pairs in the whole market (tradable or not, so it is always clear what
    the best opportunities are) and the best pairs the bot can actually trade (both venues have an adapter, different exchanges).
@@ -307,9 +310,43 @@ The report lists absent UTC hours in both the seven-day selection and retained-h
 reads restart at the earliest cached gap, so an actual upstream backfill becomes visible without restarting the bot;
 an absent observation still fails continuity. Queries remain exact-market, bounded and read-only.
 
-Decisions record assumed income, round-trip costs and break-even hours. Trade details include equivalent full-size
-position hours, integrating actual fills through entry waits and exits. These diagnostics leave the labelled 72-hour
-full-size income assumption visible. `/api/performance.groups` separates shadow research from profit-gated results.
+New entry decisions use **settlement-aware TWAP forecasts**, not 72 hours of full-size income. `EXPECTED_HOLD_HOURS`
+is only a ceiling: the seven-day median positive-edge run duration further caps the earning horizon. Both venues'
+published next-settlement timestamps, equal-base entry slices and normal-exit reductions determine estimated
+cashflows. Fees and executable bid/ask/depth costs on all four sides are included once; basis convergence is not
+credited. The lower of the current, historical mean and median edge limits projected income. Predictions can still
+change: neither historical persistence nor a passing gate guarantees profit.
+
+Profit-gated entry slices rerun this incremental calculation before adding exposure, retaining the original
+forecast deadline through waits and restarts. Old mixed-history records without persistence evidence cannot grow
+profit-gated exposure until suitable evidence is available; existing positions remain managed. The edge-decay
+confirmation timer also survives restarts. Hourly research replays now stop decayed partial entries rather than
+waiting for full entry; they remain approximate, not book/settlement-level backtests.
+
+The Overview P&L and profit curve show **profit-gated trades only**. Research and combined results remain visible
+separately. `/api/performance.summary` and `.cumulative` retain the combined scope for existing API consumers;
+`.strategy_summary`, `.research_summary`, `.strategy_cumulative`, and `.research_cumulative` are explicit scopes.
+Zero-profit records are not losses, and no-fill cancellations do not dilute executed-trade win rates. Incomplete
+open valuations return a null total, not a misleading partial profit. Open trades additionally show an estimated
+immediate-close result when fresh executable depth and fees are available; booked mark-to-market P&L is unchanged.
+
+### Entry loss controls
+
+Choose `MAX_DAILY_REALIZED_LOSS_USD`, `MAX_CONSECUTIVE_LOSSES`, and `LOSS_REENTRY_COOLDOWN_MINUTES` explicitly before
+live use. They are **unconfigured**, not invented, in paper mode. The daily budget uses net realized results by UTC
+close date; consecutive losses ignore flat records; cooldown applies to the same asset after a loss. Runtime mode
+and research/profit-gated groups are isolated. Configured limits are checked in engine admission and before further
+entry slices, never in the exit path. A missing/corrupt ledger blocks new exposure when limits are configured.
+
+After reviewing an incident, an authenticated operator can reset the loss-control observation baseline:
+
+```bash
+python -m app.tools.admin reset-loss-guards --reason "reviewed incident and approved a new observation baseline"
+```
+
+This acknowledgement is atomic and audited, scoped to the current runtime mode; it does **not** clear a kill-switch
+pause, enable live mode, change limits, or erase any trades. It also resets the current day's observed loss baseline,
+so use it only as an explicit risk decision. New log entries use UTC timestamps with `Z` and include trade IDs.
 
 Audit saved fills, funding, fees and P&L independently, or collect a day of read-only observation:
 
@@ -345,6 +382,40 @@ app/api          FastAPI app
 tests/           unit, provider, exchange, execution, risk, chaos
 ```
 
+## November execution-safety fixes
+
+The November audit regressions cover uncertain repair orders, later partial fills, restarts during
+degraded exits, live equity freshness, operator pauses during entry checks, and stale/gapped candles.
+Order intents (including repairs) are persisted before submission; unknown/nonterminal orders block
+additional exposure until queried/cancelled and resolved. Authentication errors never prove order absence.
+Pauses are rechecked after asynchronous entry work; a request already in flight cannot be unsent.
+Saved cumulative fills are updated rather than counted twice. A paper account snapshot inconsistent
+with the saved execution ledger requires manual reconciliation rather than silently resuming.
+
+The service now runs independent monitoring loops per trade. Slow risk steps are marked unhealthy;
+this removes the cross-trade polling barrier, not exchange/network latency or the limits of synchronous
+database access. No one-minute completion guarantee is possible during an outage.
+
+An **emergency** independently sends reduce-only closes on each readable leg. It never assumes the
+unreachable leg is flat, and keeps retrying that leg after the planned deadline. This can leave temporary
+one-sided exposure during an outage. Normal/controlled exits retain paired execution. An uncertain order
+must resolve/cancel on its own leg before another close is submitted there.
+
+Live closes force a final funding read and retain restart-safe, read-only settlement reconciliation for
+24 hours after closing. Late transactions within the trade's actual lifetime update P&L once and are
+audited; subsequent trades' settlements are excluded. Closed P&L is labelled `funding_pending` during
+that window. Successful reconciliation after the window marks it reconciled; failed reads remain pending
+and unhealthy. This operational window is not a holding rule or proof of complete exchange records.
+
+Management scripts never delete `data/bot.lock`. Container health checks inspect `/health.ok`, not just
+HTTP 200. The tunnel script refuses unprotected quick tunnels: use SSH, or configure a named tunnel with
+Cloudflare Access, `PUBLIC_DASHBOARD_URL` and `CLOUDFLARE_ACCESS_PROTECTED=true` only after verifying its
+policy. This is an operator acknowledgement, not automatic verification of Cloudflare's access policy.
+
+**Deployment is separate:** code changes do not restart the running bot. Review explicit loss budgets,
+back up storage, approve a clean restart, then verify recovery/health and the ledger before live use.
+None of these fixes establishes strategy profitability or enables live trading.
+
 ## What is not done
 
 - **Live orders on OKX, Gate and Hyperliquid**: paper only (no signed client). Live trading covers Binance, Bybit, MEXC,
@@ -359,9 +430,10 @@ tests/           unit, provider, exchange, execution, risk, chaos
 
 ## Going live
 
-Live mode sends **real orders with real money**. Paper results say nothing about live profitability: so far no pair has
-passed the profit check (`MIN_EXPECTED_NET_EDGE_BPS`), and live mode only opens trades that pass every check, so a live
-bot may wait a long time before its first trade. That is the intended behaviour.
+Live mode sends **real orders with real money**. Passing paper entry checks has not established profitability;
+the October paper audit found fee-churn losses even among profit-gated entries. Live mode only opens trades that
+pass every check, including explicit entry-loss controls, and may wait a long time before its first trade.
+Do not enable it merely because tests pass or because a forecast shows a positive edge.
 
 **1. Prepare each exchange account** (only the ones you will use; each trade needs two):
 
@@ -409,6 +481,9 @@ DELTA_HEDGE_TIMEOUT_MS=10000
 MIN_LIQUIDATION_DISTANCE_PCT=1
 MAX_MARGIN_UTILIZATION_PCT=80
 NORMAL_EXIT_POLICY=edge_decay
+MAX_DAILY_REALIZED_LOSS_USD=<choose your risk budget>
+MAX_CONSECUTIVE_LOSSES=<choose your loss limit>
+LOSS_REENTRY_COOLDOWN_MINUTES=<choose your cooldown; 0 explicitly disables it>
 ADMIN_API_TOKEN=<a long random string, for the kill switch>
 ```
 

@@ -103,8 +103,12 @@ def test_telegram_delivery_and_failure_never_expose_the_token(caplog):
         sent.append(str(request.url))
         return httpx.Response(200, json={"ok": True})
 
+    async def raise_and_send(notifier, *args, **kwargs):
+        await notifier.alert(*args, **kwargs)
+        await notifier.aclose()  # delivery runs in the background; closing sends what is queued
+
     n = Notifier(repo, telegram_enabled=True, bot_token="123:TOKEN", chat_id="42", transport=httpx.MockTransport(handler))
-    asyncio.run(n.alert("trade_closed", "done", trade_id=None))
+    asyncio.run(raise_and_send(n, "trade_closed", "done", trade_id=None))
     assert repo.alerts()[0].delivered and "123:TOKEN" in sent[0]  # the token is only ever in the request itself
 
     def failing(request: httpx.Request) -> httpx.Response:
@@ -112,8 +116,61 @@ def test_telegram_delivery_and_failure_never_expose_the_token(caplog):
 
     n2 = Notifier(repo, telegram_enabled=True, bot_token="123:TOKEN", chat_id="42", transport=httpx.MockTransport(failing))
     with caplog.at_level(logging.DEBUG):
-        asyncio.run(n2.alert("critical_error", "boom", severity="critical"))
+        asyncio.run(raise_and_send(n2, "critical_error", "boom", severity="critical"))
     assert "123:TOKEN" not in caplog.text and not repo.alerts()[-1].delivered
+
+
+def test_telegram_delivery_never_blocks_the_caller_and_folds_repeats():
+    """Audit 2026-11-13 (H2/H5): delivery used to run inline in the trade step (up to 10 s), and a flapping venue sent
+    20 critical alerts in 4.5 minutes. Every alert is still stored; Telegram gets one per episode."""
+    repo = Repository("sqlite://", ManualClock(T0))
+    sent, release = [], asyncio.Event()
+    clock = {"now": 0.0}
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        sent.append(request.read().decode())
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        n = Notifier(repo, telegram_enabled=True, bot_token="1:T", chat_id="42", transport=httpx.MockTransport(slow),
+                     monotonic=lambda: clock["now"])
+        await asyncio.wait_for(n.alert("venue_disconnect", "down", severity="critical", trade_id="arb1"), 1)
+        for _ in range(5):  # the same trade flapping: stored, but not sent again within the repeat window
+            clock["now"] += 15
+            await n.alert("venue_disconnect", "down again", severity="critical", trade_id="arb1")
+        await n.alert("venue_disconnect", "down", severity="critical", trade_id="arb2")  # another trade: sent
+        await n.alert("funding_payment", "+0.01", trade_id="arb1")  # milestones are never folded
+        await n.alert("funding_payment", "+0.02", trade_id="arb1")
+        clock["now"] += 700
+        await n.alert("venue_disconnect", "down", severity="critical", trade_id="arb1")  # a new episode
+        release.set()
+        await n.aclose()
+        return n
+
+    n = asyncio.run(scenario())
+    assert len(repo.alerts()) == 10 and len(sent) == 5 and n.suppressed == 5
+    assert "+5 repeated" in sent[1]  # the next message says what was held back
+
+
+def test_telegram_min_severity_and_per_minute_cap():
+    repo = Repository("sqlite://", ManualClock(T0))
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        n = Notifier(repo, telegram_enabled=True, bot_token="1:T", chat_id="42", transport=httpx.MockTransport(handler),
+                     min_severity="warning", max_per_minute=3, monotonic=lambda: 0.0)
+        await n.alert("trade_closed", "info alerts stay off the phone")
+        for i in range(5):
+            await n.alert("delta_imbalance", f"imbalance {i}", severity="warning", trade_id=f"arb{i}")
+        await n.aclose()
+
+    asyncio.run(scenario())
+    assert len(sent) == 3 and len(repo.alerts()) == 6
 
 
 def test_unknown_alert_kinds_and_severities_are_rejected():

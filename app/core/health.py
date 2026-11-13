@@ -23,6 +23,7 @@ class ComponentHealth:
     updated_at: datetime
     stale_after: float | None = None
     expire_after: float | None = None
+    critical: bool = True  # False: shown, but never makes the bot as a whole unhealthy
 
 
 class Health:
@@ -31,12 +32,15 @@ class Health:
         self._components: dict[str, ComponentHealth] = {}
 
     def mark(self, name: str, ok: bool, detail: str = "", *, stale_after: float | None = None,
-             expire_after: float | None = None) -> None:
-        self._components[name] = ComponentHealth(ok, detail[:200], self.clock.now(), stale_after, expire_after)
+             expire_after: float | None = None, critical: bool = True) -> None:
+        """`critical=False` is for observations such as one venue pair's last verification: worth showing, but a
+        single rate-limited check must not turn the whole bot red for hours (audit 2026-11-13, M4)."""
+        self._components[name] = ComponentHealth(ok, detail[:200], self.clock.now(), stale_after, expire_after,
+                                                 critical)
 
-    def _current(self) -> dict[str, tuple[bool, str, float]]:
-        """name -> (ok, detail, age in seconds) after applying the time limits. Read from API threads too, so it
-        iterates over a copy and never fails on a component added meanwhile."""
+    def _current(self) -> dict[str, tuple[bool, str, float, bool]]:
+        """name -> (ok, detail, age in seconds, critical) after applying the time limits. Read from API threads too,
+        so it iterates over a copy and never fails on a component added meanwhile."""
         now = self.clock.now()
         out = {}
         for name, c in list(self._components.items()):
@@ -45,16 +49,16 @@ class Health:
                 self._components.pop(name, None)
                 continue
             if c.stale_after is not None and age > c.stale_after:
-                out[name] = (False, f"no report for {age / 60:.0f} min (last: {c.detail})"[:200], age)
+                out[name] = (False, f"no report for {age / 60:.0f} min (last: {c.detail})"[:200], age, c.critical)
             else:
-                out[name] = (c.ok, c.detail, age)
+                out[name] = (c.ok, c.detail, age, c.critical)
         return out
 
     def snapshot(self) -> dict[str, dict]:
-        return {name: {"ok": ok, "detail": detail, "age_seconds": round(age, 1)}
-                for name, (ok, detail, age) in sorted(self._current().items())}
+        return {name: {"ok": ok, "detail": detail, "age_seconds": round(age, 1), "critical": critical}
+                for name, (ok, detail, age, critical) in sorted(self._current().items())}
 
     @property
     def all_ok(self) -> bool:
         current = self._current()
-        return bool(current) and all(ok for ok, _, _ in current.values())
+        return bool(current) and all(ok for ok, _, _, critical in current.values() if critical)

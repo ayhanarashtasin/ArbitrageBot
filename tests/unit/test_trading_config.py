@@ -22,6 +22,7 @@ def full_live_values():
         min_liquidation_distance_pct=35, max_margin_utilization_pct=50, max_concurrent_trades=1,
         max_total_gross_notional_usd=2000, max_notional_per_venue_usd=1000, max_notional_per_asset_usd=1000,
         normal_exit_policy="edge_decay",
+        max_daily_realized_loss_usd=10, max_consecutive_losses=3, loss_reentry_cooldown_minutes=60,
     )
 
 
@@ -83,6 +84,15 @@ def test_live_passes_only_when_everything_explicit():
                  **full_live_values())
     check_live_gate(s)
     assert all(v == "explicit" for k, v in s.resolve().provenance.items() if k in REQUIRED_BEFORE_LIVE)
+
+
+def test_live_requires_explicit_loss_controls_and_cannot_disable_slice_checks():
+    values = full_live_values()
+    del values["max_daily_realized_loss_usd"]
+    with pytest.raises(LiveGateError, match="MAX_DAILY_REALIZED_LOSS_USD"):
+        settings(run_mode="live", **values).resolve()
+    with pytest.raises(LiveGateError, match="ENTRY_SLICE_GATES"):
+        settings(run_mode="live", entry_slice_gates=False, **full_live_values()).resolve()
 
 
 def test_live_fails_with_wrong_phrase():

@@ -173,7 +173,8 @@ def test_entry_slice_fills_both_legs_concurrently():
     delta = run(ex.delta())
     assert abs(delta.net_usd) < 1 and not ex.unsafe(delta)
     kinds = [k for k, _ in ex.events_log]
-    assert kinds == ["slice_result"]
+    assert kinds.count("order_pending") == kinds.count("order_resolved") == 2
+    assert kinds[-1] == "slice_result"  # submission intents are audited before the slice result
 
 
 def test_slice_below_minimum_is_refused_not_sent():

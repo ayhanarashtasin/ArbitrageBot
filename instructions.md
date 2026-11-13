@@ -359,11 +359,11 @@ The bot includes administrative and observation CLI utilities located in `app.to
 ## 10. Troubleshooting & FAQ
 
 ### Issue: `Another bot instance is running or holds data/bot.lock`
-**Cause:** The bot uses single-instance locking (`app.core.instance_lock`). If a previous process crashed or was forcefully killed (`kill -9`), the lockfile might remain.  
+**Cause:** The bot uses single-instance locking (`app.core.instance_lock`). Another process may still own the OS lock. A leftover file after a crash is normal and does not retain the lock.
 **Resolution:**  
 1. Ensure no rogue uvicorn process is running: `pgrep -af uvicorn`
-2. If no process is running, remove the stale lockfile: `rm data/bot.lock`
-3. Restart the service: `sudo systemctl restart arbitrage-bot`
+2. **Never remove `data/bot.lock`.** Deleting an actively locked file can bypass single-instance protection on Linux.
+3. Stop the owning process cleanly before an approved service restart. The OS releases the lock automatically.
 
 ### Issue: Exchange returns `HTTP 403 Forbidden` or `Geo-restricted`
 **Cause:** Some exchanges (e.g. BloFin, OKX) restrict certain IP blocks or datacenter hosting providers.  
