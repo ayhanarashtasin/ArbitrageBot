@@ -92,7 +92,11 @@ class LoopMonitor:
                             self._where())
 
     def _where(self) -> str:
+        """The bot's own innermost frames (the cause) followed by the innermost library frames (what it waits on)."""
         frame = sys._current_frames().get(self._loop_thread) if self._loop_thread is not None else None
         if frame is None:
             return "  (stack unavailable)"
-        return "".join(traceback.format_stack(frame, limit=8)).rstrip()
+        stack = traceback.extract_stack(frame)
+        own = [f for f in stack if "/app/" in f.filename and "site-packages" not in f.filename][-6:]
+        inner = [f for f in stack[-3:] if f not in own]
+        return "".join(traceback.format_list(own + inner)).rstrip()

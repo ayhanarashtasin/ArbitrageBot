@@ -513,10 +513,16 @@ class Repository:
             s.execute(delete(m.ZeroDeltaMarket).where(m.ZeroDeltaMarket.received_at < cutoff))
             s.execute(delete(m.ZeroDeltaHistory).where(m.ZeroDeltaHistory.recorded_at < cutoff))
             s.execute(delete(m.ZeroDeltaProviderEvent).where(m.ZeroDeltaProviderEvent.recorded_at < cutoff))
-            s.execute(delete(m.ZeroDeltaSummaryBatch)
-                      .where(m.ZeroDeltaSummaryBatch.as_of < now - timedelta(days=keep_batch_days)))
             s.execute(delete(m.EquitySnapshot)
                       .where(m.EquitySnapshot.recorded_at < now - timedelta(days=keep_snapshot_days)))
+        # Summary batches are ~2.3 MB each: one per transaction, so no other writer waits behind a long delete
+        # (2026-11-13: deleting two days of them in one statement held the write lock for close to a minute).
+        with self.session() as s:
+            old = list(s.scalars(select(m.ZeroDeltaSummaryBatch.id)
+                                 .where(m.ZeroDeltaSummaryBatch.as_of < now - timedelta(days=keep_batch_days))))
+        for batch_id in old:
+            with self.session() as s:
+                s.execute(delete(m.ZeroDeltaSummaryBatch).where(m.ZeroDeltaSummaryBatch.id == batch_id))
 
     def latest_selection(self) -> dict:
         """The most recent saved selection, rebuilt from the database (empty dict if none).

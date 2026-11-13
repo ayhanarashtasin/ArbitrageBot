@@ -890,7 +890,7 @@ class Scanner:
             self.health.mark("scanner", True, f"{ok} coins, {total_pairs} pairs, {self.sweep['opened']} opened",
                              stale_after=scan_stale_seconds(self.params))
         try:
-            self.repo.prune_discovery()
+            await self.repo.offload(self.repo.prune_discovery)  # housekeeping: off the event loop
         except Exception:  # noqa: BLE001 - housekeeping must never break a scan
             log.exception("could not prune old discovery rows")
         return [reports[a] for a in assets if a in reports]
@@ -1016,7 +1016,7 @@ class Scanner:
                     + (f"; partial: {timeouts} market query timeout(s)" if timeouts else ""),
                     stale_after=scan_stale_seconds(self.params))
             try:
-                self.repo.prune_discovery()
+                await self.repo.offload(self.repo.prune_discovery)  # housekeeping: off the event loop
             except Exception:  # housekeeping must never interrupt the independent trade engine
                 log.exception("could not prune old database discovery rows")
         except (ZeroDeltaError, ExceptionGroup) as exc:
