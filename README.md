@@ -110,6 +110,7 @@ accounts: see [Going live](#going-live).
 
 ```bash
 python -m venv .venv && source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt -c constraints.txt  # the exact versions production runs
 pip install -e ".[dev]"
 cp .env.example .env                                         # then edit .env (never commit it)
 python -m pytest                                             # the full suite needs no network or credentials
@@ -415,6 +416,32 @@ policy. This is an operator acknowledgement, not automatic verification of Cloud
 **Deployment is separate:** code changes do not restart the running bot. Review explicit loss budgets,
 back up storage, approve a clean restart, then verify recovery/health and the ledger before live use.
 None of these fixes establishes strategy profitability or enables live trading.
+
+## 13 November audit fixes (AUDIT-2026-11-13.md)
+
+**The hourly freeze is gone.** Every sweep used to look for picks due for their week-later assessment by
+parsing every saved selection's JSON on the event loop: all trade management, the API and the kill switch
+stopped for 2-4.6 minutes every hour. Assessments now live in the small `selection_scores` table (an indexed
+join finds due picks), slow sweep database work runs in a worker thread, and an **event-loop watchdog**
+(`event_loop` in `/health`) logs where the loop is stuck if it ever stops for more than 5 s and stays red for
+10 minutes afterwards. Older saved picks were converted once, in the background, at the first start.
+
+- **Saved picks are smaller.** Frozen funding evidence is stored losslessly in a compact column form
+  (`app/persistence/evidence.py`; `expand()` restores the original observations) and once per sweep.
+  Summary batches are kept 8 days.
+- **Venue cool-down.** After HTTP 429/418 (honouring `Retry-After`), 403/451 or a venue's own rate-limit code,
+  every request to that venue waits out a pause instead of being sent seconds later; refusals double the pause
+  up to 10 minutes. A trade never leaves DEGRADED on a cycle whose own reads failed, and a repeat disconnect
+  within 10 minutes is a warning, not another critical alert.
+- **Telegram** delivery runs in the background (never inside a trade step), sends a repeated alert of one
+  trade at most once per 10 minutes and at most 20 messages a minute; `TELEGRAM_MIN_SEVERITY` filters routine
+  alerts. Every alert is still stored and logged.
+- **Entry slices** are checked against `MAX_ALLOWED_SLIPPAGE_BPS` on the very books they are sent against,
+  both legs before either order (a refusal waits like any slice gate).
+- **Dashboard:** each view fetches only its own data, refreshes never overlap, order times are fill times,
+  returns are on the filled (not target) size, and the tradable track record shows assessed picks.
+- `/health` and the startup alert name the running git commit and whether the tree had uncommitted changes.
+  Venue-pair checks are informational and no longer make the whole bot unhealthy.
 
 ## What is not done
 
