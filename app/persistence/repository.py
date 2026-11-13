@@ -587,6 +587,8 @@ class Repository:
         """Assessed picks, newest first. `kind` is the pick's list (overall | tradable); `score_kind` is the kind of
         assessment. Audit 2026-11-13: the assessment's own "kind" used to overwrite the pick's, so the dashboard's
         tradable track record never showed a scored pick."""
+        if not self.selections_migrated():
+            return self._legacy_track_record(limit)
         with self.session() as s:
             rows = s.execute(
                 select(m.Selection.id, m.Selection.run_at, m.Selection.kind, m.Selection.asset, m.Selection.long_venue,
@@ -599,6 +601,22 @@ class Repository:
             score_kind = result.pop("kind", None)
             out.append({**result, "id": sid, "picked_at": _iso_utc(run_at), "kind": kind, "score_kind": score_kind,
                         "asset": asset, "long": long_venue, "short": short_venue, "score_apr": float(score_apr)})
+        return out
+
+    def _legacy_track_record(self, limit: int) -> list[dict]:
+        """Until the one-time migration has finished, assessments are read where they used to be (inside each saved
+        pick's JSON: the old, slow scan). Nothing new is assessed meanwhile, because nothing is due yet."""
+        with self.session() as s:
+            rows = s.scalars(select(m.Selection).where(
+                m.Selection.detail["forward_score"].as_string().is_not(None))
+                .order_by(m.Selection.id.desc()).limit(limit)).all()
+            out = []
+            for r in rows:
+                score = dict(r.detail["forward_score"])
+                score_kind = score.pop("kind", None)
+                out.append({**score, "id": r.id, "picked_at": _iso_utc(r.run_at), "kind": r.kind,
+                            "score_kind": score_kind, "asset": r.asset, "long": r.long_venue,
+                            "short": r.short_venue, "score_apr": float(r.score_apr)})
         return out
 
     def migrate_selections_step(self, max_rows: int = 10) -> bool:

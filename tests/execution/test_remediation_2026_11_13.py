@@ -78,6 +78,9 @@ def test_c1_due_picks_are_found_without_json_and_only_after_old_scores_are_migra
         s.delete(s.get(m.KeyValue, SELECTIONS_MIGRATION_KEY))
     repo._kv_cache.pop(SELECTIONS_MIGRATION_KEY, None)
     assert repo.due_selections() == []  # never score anything before the old assessments are known
+    legacy = repo.selection_track_record()  # meanwhile the track record still reads them where they were
+    assert [r["id"] for r in legacy] == [scored] and legacy[0]["kind"] == "tradable"
+    assert legacy[0]["score_kind"] == "out_of_sample_hourly_estimate"
     steps = 0
     while not repo.migrate_selections_step(max_rows=1):
         steps += 1
