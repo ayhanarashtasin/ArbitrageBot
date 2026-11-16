@@ -134,6 +134,27 @@ def test_replay_stops_a_decayed_entry_before_finishing_the_six_hour_plan():
     assert result.exit_fees == D("0.10") and result.net == D("-0.20")
 
 
+def _alternating_replay(up, down, hours=48):
+    """Short leg alternates between `up` and `down` percent per hour; the long leg pays nothing."""
+    from app.core.trading_config import TradingSettings
+    from app.strategy.simulation import SimRules
+    rules = SimRules.from_params(TradingSettings(_env_file=None).resolve())
+    short = {T0 + timedelta(hours=h): D(str(up if h % 2 == 0 else down)) for h in range(hours)}
+    return simulate_pair(hourly(0, hours), short, notional_usd=D(1000), child_cap_usd=D(100), entry_minutes=360,
+                         long_fee=D("0.0005"), short_fee=D("0.0005"), slippage_bps=D(0), rules=rules)
+
+
+def test_replay_exits_when_the_edge_averages_negative_even_if_every_other_hour_is_positive():
+    # Same rule as the forward engine (app/risk/exit_policy.py): the old "every hour below the floor" rule never
+    # ended this replay, because each negative hour was followed by a positive one.
+    result = _alternating_replay(0.01, -0.03)
+    assert result.exit_reason == "edge_decayed" and result.held_hours <= 3
+
+
+def test_replay_holds_when_the_edge_averages_positive_despite_negative_hours():
+    assert _alternating_replay(0.03, -0.01).exit_reason != "edge_decayed"
+
+
 def test_curve_ends_at_the_final_net_and_drawdown_is_measured():
     r = sim(0.00, 0.001)
     assert r.curve[-1][1] == r.net and r.curve[0][0] == T0

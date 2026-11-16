@@ -151,8 +151,9 @@ def test_edge_decay_holds_while_the_average_stays_positive():
 
 
 def test_flickering_readings_cannot_hide_a_negative_average():
-    # Live arb0058 (IOST, 2026-10-25): the venue estimate swung around zero, so under the old rule (every reading at
-    # or below the floor for the whole window) one positive reading per hour kept a losing trade open for six days.
+    # Live arb0058 (IOST long OKX / short Bybit, 25 Oct to 1 Nov): the pair's net reading swung around zero, so under the
+    # old rule (every reading at or below the floor for the whole window) a single positive reading restarted the hour
+    # and the trade paid net funding for six days without an exit.
     m = EdgeDecayMonitor(P)
     sig, at = _feed(m, ["-0.0010", "0.0001", "-0.0001", "0.0002", "0.0002", "-0.0001"] * 40)
     assert sig is not None and sig.reason == "edge_decayed"

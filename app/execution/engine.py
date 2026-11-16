@@ -644,7 +644,7 @@ class TradeEngine:
         if state in (S.HEDGED_OPEN, S.ENTERING) and obs.net_funding_per_hour is not None:
             sig = active.monitor.update(now, active.opened_at, obs.net_funding_per_hour)
             # The readings behind the average are saved every few minutes, so a restart keeps the window it had.
-            if sig or active.edge_saved_at is None or now - active.edge_saved_at >= EDGE_WINDOW_SAVE_EVERY:
+            if active.edge_saved_at is None or now - active.edge_saved_at >= EDGE_WINDOW_SAVE_EVERY:
                 self.repo.merge_context(active.id, edge_window=active.monitor.snapshot())
                 active.edge_saved_at = now
             if sig and state is S.HEDGED_OPEN:

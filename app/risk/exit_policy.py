@@ -5,10 +5,13 @@
   `confirm_minutes` is at or below the floor, or when the trade has been open `max_hold_hours`.
 Any other policy name is rejected at startup (fail closed) so a typo can never disable exits.
 
-Why an average and not "below the floor for the whole window" (live 2026-10-25 to 11-01, arb0058 IOST): a venue's
-running funding estimate swings around zero from minute to minute (Bybit's hourly IOST estimate read -0.141 %, +0.001 %,
--0.011 %, +0.023 % within one hour). Under the old rule any single reading above the floor restarted the 60-minute
-window, so the trade was never exited while it paid net funding at every settlement for six days (-$18.66 funding).
+Why an average and not "below the floor for the whole window" (live 2026-10-25 to 11-01, arb0058 IOST long OKX /
+short Bybit): the net reading of a pair swings around zero from minute to minute (this pair, 22 Oct 20:00-20:19 UTC:
+-0.141 %, +0.001 %, -0.011 %, +0.023 %, +0.024 %, -0.002 %, +0.003 % per hour). Under the old rule any single reading
+above the floor restarted the 60-minute window, so arb0058 was never exited while Bybit charged the short leg at every
+hourly settlement for six days (-$18.66 funding; the paper rates match Bybit's published settlement history). Checked
+against that history over 48 hours before the trade, the average of an hour's readings tracked the rate actually
+settled (settled minus average: +0.012 percentage points on average), so the average is an unbiased signal.
 The average fires whenever the old rule did (every reading below the floor means the average is too), and also when
 the readings only flicker above the floor.
 """

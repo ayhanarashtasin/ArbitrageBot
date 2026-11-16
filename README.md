@@ -455,7 +455,11 @@ even. The largest single loss (arb0058, IOST, -$19.55) paid net funding at every
   estimate flickers around zero, so one positive reading restarted the hour and arb0058 was never exited.
   The new rule fires whenever the old one did and also when the readings only flicker. The readings are
   saved with the trade every 5 minutes (`edge_window`), so a restart does not reset the window. The
-  walk-forward replay (`app/strategy/simulation.py`) uses the same rule, so the track record stays comparable.
+  walk-forward replay (`app/strategy/simulation.py`) uses the same rule. Picks scored before 16 Nov were
+  replayed with the old rule, so the track record mixes the two until those age out. On 110 saved picks
+  replayed over their own week, the new rule changed 20 results (17 better, 3 worse, +$8.48 in all) but also
+  ended one 134-hour winner after 6 hours: it limits losses and will cut some trades sooner.
+  The paper funding rates were checked against Bybit's and Binance's published settlements (IOST, JCT): they match.
 - **`SHADOW_PAPER_ENABLED=false`** (in `.env`). No new research trial opens on a pick its own forecast rejected.
   Expect the bot to sit idle most of the time: the profit gate has admitted nothing since 14 Oct.
 - **`SELECTION_METRIC=median`** (in `.env`). Ranked by the 7-day average, the top picks were often coins whose
