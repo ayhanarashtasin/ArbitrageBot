@@ -1,4 +1,6 @@
-"""Regressions for the fixes of the 2026-11-13 audit (AUDIT-2026-11-13.md). Each test names the finding it guards."""
+"""Regressions for the fixes of the 2026-11-13 audit (a private report kept on the server, not in this repository).
+
+Each test names the finding it guards."""
 
 import asyncio
 import json

@@ -61,3 +61,8 @@ skills-lock.json
 .DS_Store
 Thumbs.db
 ehthumbs.db
+
+# ==============================================================================
+# Private operations reports (they describe this server; the repository is public)
+# ==============================================================================
+AUDIT-*.md

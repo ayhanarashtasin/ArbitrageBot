@@ -417,7 +417,7 @@ policy. This is an operator acknowledgement, not automatic verification of Cloud
 back up storage, approve a clean restart, then verify recovery/health and the ledger before live use.
 None of these fixes establishes strategy profitability or enables live trading.
 
-## 13 November audit fixes (AUDIT-2026-11-13.md)
+## 13 November audit fixes
 
 **The hourly freeze is gone.** Every sweep used to look for picks due for their week-later assessment by
 parsing every saved selection's JSON on the event loop: all trade management, the API and the kill switch
