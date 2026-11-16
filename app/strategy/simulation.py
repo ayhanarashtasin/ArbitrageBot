@@ -8,7 +8,8 @@ A replay of the pair's real hourly funding (Zero Delta) through the way the bot 
       each side is its own account holding notional / leverage x equity multiple (a true 4x account by default),
       marked to hourly prices of the underlying: either side at or below 30 % of its starting equity starts the
       3-hour controlled exit, either side below 10 % closes everything at once (the 1-minute emergency exit);
-      the normal exit fires when the net funding edge stays at or below the floor for the confirmation time, or at
+      the normal exit fires when the AVERAGE net funding edge over the confirmation time (at least one hour of
+      hourly points) is at or below the floor, the same rule as the forward engine (app/risk/exit_policy.py), or at
       the maximum holding time;
     without `rules` the position is simply held to the end of the window;
   - `start`/`end` pick the window, so a pair chosen on one week can be replayed on the FOLLOWING week (walk-forward),
@@ -25,6 +26,8 @@ The percent-per-hour edge is used exactly as stored.
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+
+from app.risk.exit_policy import EdgeWindow
 
 D = Decimal
 HOURS_PER_YEAR = D(8760)
@@ -166,7 +169,9 @@ def simulate_pair(
     if not use_prices:
         prices = {}  # a partial price series cannot masquerade as an equity-risk simulation
     equity0 = notional_usd / rules.leverage * rules.equity_multiple if rules else None
-    confirm = timedelta(minutes=rules.normal_exit_confirm_minutes) if rules else None
+    # Hourly points: the window holds at least two of them (the hour before and this one).
+    edge_window = (EdgeWindow(max(timedelta(minutes=rules.normal_exit_confirm_minutes), H),
+                              rules.normal_exit_floor_per_hour) if rules else None)
 
     def px(t: datetime) -> Decimal | None:
         """Price at time t: the close of the hour that ends at t (or the open of the one that starts there)."""
@@ -185,7 +190,6 @@ def simulate_pair(
     exit_share = D(0)  # exposure fraction when the FIRST exit began: what the exit closes in total
     qty_at_exit = D(0)
     closed_at: datetime | None = None
-    below_since: datetime | None = None
     positive, hours_seen = 0, 0
     min_ratio = {"long": D(1), "short": D(1)}
     max_move = D(0)
@@ -269,13 +273,9 @@ def simulate_pair(
         # Match the forward engine: decay is monitored DURING entry, and a confirmed stop prevents
         # the next entry slice. Waiting until the entire six-hour plan finished overstated replay income.
         if rules is not None and exit_start is None:
-            now_edge = (short_rates[t] - long_rates[t]) / 100
-            if now_edge <= rules.normal_exit_floor_per_hour:
-                below_since = below_since or t
-                if t - below_since >= confirm:
-                    begin_exit(t, "normal", "edge_decayed", rules.normal_exit_hours)
-            else:
-                below_since = None
+            edge_window.add(t, (short_rates[t] - long_rates[t]) / 100)
+            if edge_window.decayed(t):
+                begin_exit(t, "normal", "edge_decayed", rules.normal_exit_hours)
             if exit_start is None and elapsed >= rules.max_hold_hours:
                 begin_exit(t, "normal", "max_hold", rules.normal_exit_hours)
         if rules is not None and k > 0:

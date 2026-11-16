@@ -124,17 +124,52 @@ def test_zero_baseline_is_not_divided():
 
 # ---- normal exit policy ----------------------------------------------------------------------
 
-def test_edge_decay_needs_confirmation_and_resets_on_recovery():
+def _feed(m, values, *, every=timedelta(minutes=1), start=T0):
+    """One reading per step; returns the first signal and the minute it came at."""
+    for i, v in enumerate(values):
+        sig = m.update(start + every * i, T0, D(v))
+        if sig is not None:
+            return sig, i
+    return None, None
+
+
+def test_edge_decay_needs_a_full_window_of_readings():
     m = EdgeDecayMonitor(P)
-    t = T0
-    assert m.update(t, T0, D("0.0001")) is None
-    assert m.update(t + timedelta(minutes=1), T0, D(0)) is None  # decay starts
-    assert m.update(t + timedelta(minutes=30), T0, D("-0.0001")) is None
-    assert m.update(t + timedelta(minutes=40), T0, D("0.0002")) is None  # recovered: window resets
-    assert m.below_since is None
-    assert m.update(t + timedelta(minutes=50), T0, D(0)) is None
-    sig = m.update(t + timedelta(minutes=50 + P.normal_exit_confirm_minutes), T0, D(0))
+    confirm = P.normal_exit_confirm_minutes
+    sig, _ = _feed(m, ["0"] * (confirm - 10))  # at the floor, but not yet a full window of evidence
+    assert sig is None
+    sig, at = _feed(m, ["0"] * 30, start=T0 + timedelta(minutes=confirm - 10))
+    assert sig is not None and sig.reason == "edge_decayed" and at <= 10
+
+
+def test_edge_decay_holds_while_the_average_stays_positive():
+    # Brief dips below the floor do not end a trade whose readings average above it.
+    m = EdgeDecayMonitor(P)
+    sig, _ = _feed(m, ["0.0002", "0.0002", "-0.0001"] * 100)
+    assert sig is None
+    assert m.average() > 0
+
+
+def test_flickering_readings_cannot_hide_a_negative_average():
+    # Live arb0058 (IOST, 2026-10-25): the venue estimate swung around zero, so under the old rule (every reading at
+    # or below the floor for the whole window) one positive reading per hour kept a losing trade open for six days.
+    m = EdgeDecayMonitor(P)
+    sig, at = _feed(m, ["-0.0010", "0.0001", "-0.0001", "0.0002", "0.0002", "-0.0001"] * 40)
     assert sig is not None and sig.reason == "edge_decayed"
+    assert at <= P.normal_exit_confirm_minutes + 1
+
+
+def test_edge_window_survives_a_snapshot_and_drops_readings_that_aged_out():
+    m = EdgeDecayMonitor(P)
+    _feed(m, ["0"] * 40)
+    saved = m.snapshot()
+    again = EdgeDecayMonitor(P)
+    again.restore(saved)
+    assert again.average() == 0
+    # Two hours later every saved reading is outside the window: one new reading alone never decides.
+    later = T0 + timedelta(hours=3)
+    assert again.update(later, T0, D("-0.001")) is None
+    assert not again.window.covered(later)
 
 
 def test_max_hold_forces_exit_even_with_good_edge():

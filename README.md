@@ -443,6 +443,29 @@ join finds due picks), slow sweep database work runs in a worker thread, and an 
 - `/health` and the startup alert name the running git commit and whether the tree had uncommitted changes.
   Venue-pair checks are informational and no longer make the whole bot unhealthy.
 
+## 16 November: why the paper trades lost, and three changes
+
+Of 98 closed paper trades (6 Oct to 16 Nov), 13 made money and the total was -$86.53: $20.46 of funding
+against $99.52 of fees. 87 of them were research trials whose own forecast had rejected them (-$79.11).
+Trades closed within a day earned $4.96 of funding and paid $67.50 of fees; trades held longer roughly broke
+even. The largest single loss (arb0058, IOST, -$19.55) paid net funding at every settlement for six days.
+
+- **Edge-decay exit uses the average over the window** (`app/risk/exit_policy.py`). It used to need every
+  reading at or below the floor for the whole `NORMAL_EXIT_CONFIRM_MINUTES`. A venue's running funding
+  estimate flickers around zero, so one positive reading restarted the hour and arb0058 was never exited.
+  The new rule fires whenever the old one did and also when the readings only flicker. The readings are
+  saved with the trade every 5 minutes (`edge_window`), so a restart does not reset the window. The
+  walk-forward replay (`app/strategy/simulation.py`) uses the same rule, so the track record stays comparable.
+- **`SHADOW_PAPER_ENABLED=false`** (in `.env`). No new research trial opens on a pick its own forecast rejected.
+  Expect the bot to sit idle most of the time: the profit gate has admitted nothing since 14 Oct.
+- **`SELECTION_METRIC=median`** (in `.env`). Ranked by the 7-day average, the top picks were often coins whose
+  edge came from one spike (SOPH: average 127 % APR, median -5 %), and `median_funding_positive` refuses those
+  at every check, so they held a selection slot all hour without any chance of trading. Pairs with a median
+  at or below zero are no longer ranked.
+
+The entry check `net_funding_positive_now` still reads the current funding at that moment: project.md section 19
+locks "current venue funding is positive" as an entry condition.
+
 ## What is not done
 
 - **Live orders on OKX, Gate and Hyperliquid**: paper only (no signed client). Live trading covers Binance, Bybit, MEXC,

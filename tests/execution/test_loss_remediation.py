@@ -93,20 +93,33 @@ def test_an_entry_guard_does_not_prevent_finalizing_already_filled_entry_work():
     assert w.repo.get_trade(active.id).state == "HEDGED_OPEN"
 
 
-def test_edge_decay_confirmation_timer_is_not_reset_by_a_restart():
+def _decay_then_restart(*, keep_window: bool):
+    """30 minutes of zero net funding, a restart, then 31 more minutes: 61 minutes of readings at the floor."""
     w = World()
     active = w.open()
     w.step()
     w.src["S"].rate_per_hour = D(0)
-    w.step()
-    below = active.monitor.below_since
-    w.clock.advance(minutes=30)
+    for _ in range(30):
+        w.clock.advance(minutes=1)
+        w.step()
+    assert w.repo.get_trade(active.id).context.get("edge_window", {}).get("buckets")
+    if not keep_window:
+        w.repo.merge_context(active.id, edge_window=None)
     restored = w.new_engine()
     assert run(restored.recover()) == []
-    assert restored.active[active.id].monitor.below_since == below
-    w.clock.advance(minutes=31)
-    w.step(engine=restored)
-    assert w.repo.get_trade(active.id).context["entry_stopped"]["reason"] == "edge_decayed"
+    for _ in range(31):
+        w.clock.advance(minutes=1)
+        w.step(engine=restored)
+    return w.repo.get_trade(active.id).context
+
+
+def test_edge_decay_window_is_not_reset_by_a_restart():
+    assert _decay_then_restart(keep_window=True)["entry_stopped"]["reason"] == "edge_decayed"
+
+
+def test_without_the_saved_window_a_restart_would_need_a_fresh_hour():
+    # The control for the test above: the saved readings are what let the stop come on time.
+    assert _decay_then_restart(keep_window=False).get("entry_stopped") is None
 
 
 def test_loss_guard_reset_needs_auth_is_audited_and_does_not_resume_the_kill_switch():

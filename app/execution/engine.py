@@ -126,6 +126,7 @@ class ActiveTrade:
     error_signature: tuple[str, str] | None = None
     disconnect_alerted_at: datetime | None = None  # last CRITICAL venue_disconnect alert for this trade
     disconnects: int = 0  # DEGRADED entries since that alert
+    edge_saved_at: datetime | None = None  # when the edge-decay readings were last saved with the trade
     step_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @property
@@ -147,6 +148,8 @@ LAST_KNOWN_PRICE_MAX_AGE = timedelta(minutes=5)
 STALE_ALERT_AFTER = timedelta(seconds=30)
 # Live legs: funding is read from the venue's own account records (venues post a settlement within minutes).
 LIVE_FUNDING_POLL = timedelta(minutes=10)
+# How often an open trade's edge-decay readings are saved (they survive a restart, see EdgeWindow).
+EDGE_WINDOW_SAVE_EVERY = timedelta(minutes=5)
 # Operational reconciliation window, not a holding rule: positions are already flat during these reads.
 LIVE_FUNDING_RECONCILE_WINDOW = timedelta(hours=24)
 # A trade that degrades again within this long after a critical venue_disconnect alert gets a warning, not another
@@ -639,11 +642,11 @@ class TradeEngine:
         # The edge-decay monitor also watches entries: a position whose edge has gone must stop growing. The same
         # monitor carries on once the entry ends, so the normal exit then follows from the same evidence.
         if state in (S.HEDGED_OPEN, S.ENTERING) and obs.net_funding_per_hour is not None:
-            previous_below = active.monitor.below_since
             sig = active.monitor.update(now, active.opened_at, obs.net_funding_per_hour)
-            if active.monitor.below_since != previous_below:
-                self.repo.merge_context(active.id, edge_below_since=(active.monitor.below_since.isoformat()
-                                        if active.monitor.below_since else None))
+            # The readings behind the average are saved every few minutes, so a restart keeps the window it had.
+            if sig or active.edge_saved_at is None or now - active.edge_saved_at >= EDGE_WINDOW_SAVE_EVERY:
+                self.repo.merge_context(active.id, edge_window=active.monitor.snapshot())
+                active.edge_saved_at = now
             if sig and state is S.HEDGED_OPEN:
                 normal_signal, active.exit_reason = True, sig.reason
             elif sig:
@@ -1371,8 +1374,8 @@ class TradeEngine:
         pair_data = (row.context or {}).get("zero_delta")
         active.pair = PairAnalytics.model_validate(pair_data) if pair_data else None
         self._restore_economics(active, row.context or {})
-        decay_since = (row.context or {}).get("edge_below_since")
-        active.monitor.below_since = as_utc(datetime.fromisoformat(decay_since)) if decay_since else None
+        # Trades saved before 2026-11-16 carry only `edge_below_since`: their window starts afresh after the restart.
+        active.monitor.restore((row.context or {}).get("edge_window"))
         self._load_ledgers(active)
         # entry progress = slices whose orders exist; exit progress restarts safely (reduce-only)
         done = self.repo.slices(row.id, "entry")
