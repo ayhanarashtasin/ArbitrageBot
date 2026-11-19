@@ -143,7 +143,7 @@ def build_runtime(
     telegram_token = settings.telegram_bot_token.get_secret_value().strip() if settings.telegram_bot_token else None
     notifier = Notifier(repo, telegram_enabled=settings.telegram_enabled, bot_token=telegram_token,
                         chat_id=settings.telegram_chat_id, secrets=secrets,
-                        min_severity=settings.telegram_min_severity)
+                        min_severity=settings.telegram_min_severity, mode=settings.run_mode)
 
     adapters: dict = {}
     lookup = source_for_venue or default_source_lookup(adapters)
@@ -173,11 +173,12 @@ def build_runtime(
     telegram_commands = None
     if settings.telegram_commands_enabled:
         try:
-            if not engine.supports_manual_paper:
-                raise ValueError("Telegram /open is available only in paper mode.")
+            if not (engine.supports_manual_paper or engine.supports_manual_live):
+                raise ValueError("Telegram commands need a paper or live trade engine.")
             telegram_commands = TelegramCommands(token=telegram_token or "",
                 allowed_user_id=(settings.telegram_allowed_user_id or "").strip(), scanner=scanner,
-                repo=repo, clock=clock, health=health)
+                repo=repo, clock=clock, health=health,
+                live_trading=live and settings.telegram_live_commands_enabled)
         except ValueError as exc:
             log.warning("Telegram commands disabled: %s", exc)
             health.mark("telegram_commands", False, str(exc), critical=False)

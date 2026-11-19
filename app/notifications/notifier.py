@@ -49,7 +49,7 @@ class Notifier:
                  chat_id: str | None = None, secrets: list[str] | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, min_severity: str = "info",
                  repeat_window: float = REPEAT_WINDOW_SECONDS, max_per_minute: int = MAX_PER_MINUTE,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, mode: str | None = None):
         if min_severity not in SEVERITIES:
             raise ValueError(f"unknown severity {min_severity!r}")
         self._repo = repo
@@ -59,6 +59,8 @@ class Notifier:
         if bot_token:
             self._secrets.append(bot_token)
         self._transport = transport
+        # Telegram messages say which money they are about; the stored alert text stays as it was.
+        self._tag = f"[{mode.upper()}] " if mode else ""
         self._min_level = SEVERITIES.index(min_severity)
         self._repeat_window, self._max_per_minute, self._now = repeat_window, max_per_minute, monotonic
         self._last_sent: dict[tuple[str, str | None], float] = {}
@@ -92,7 +94,7 @@ class Notifier:
             self.suppressed += 1
             return
         prefix = {"info": "ℹ️", "warning": "⚠️", "critical": "🚨"}[severity]
-        body = f"{prefix} {kind}" + (f" ({trade_id})" if trade_id else "") + f"\n{text}"
+        body = f"{self._tag}{prefix} {kind}" + (f" ({trade_id})" if trade_id else "") + f"\n{text}"
         if self._held_back:
             body += f"\n(+{self._held_back} repeated or rate-limited alert(s) not sent; see the dashboard)"
             self._held_back = 0

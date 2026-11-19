@@ -50,6 +50,8 @@ class FakeTelegram:
     def __init__(self, batches):
         self.batches = list(batches)
         self.calls, self.replies, self.menus, self.answers, self.cleared = [], [], [], [], []
+        self.fail_menu = False
+        self.hold = None  # keep polling (no stop) while this returns True: a started close/entry can then finish
         self.verify_calls, self.next_message_id = 0, 1
         self.stop = asyncio.Event()
 
@@ -63,7 +65,8 @@ class FakeTelegram:
                 batch = self.batches.pop(0)
                 result = batch(self) if callable(batch) else batch
             else:
-                self.stop.set()
+                if self.hold is None or not self.hold():
+                    self.stop.set()
                 result = []
         elif action == "getMe":
             self.verify_calls += 1
@@ -79,6 +82,10 @@ class FakeTelegram:
             self.next_message_id += 1
         elif action == "answerCallbackQuery":
             self.answers.append(data["text"])
+            result = True
+        elif action == "setMyCommands":
+            if self.fail_menu:
+                return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request"})
             result = True
         else:
             assert action == "editMessageReplyMarkup" and data["reply_markup"] == {"inline_keyboard": []}
@@ -411,6 +418,8 @@ def test_long_poll_releases_on_shutdown_and_reports_optional_health():
 
         async def request(r):
             nonlocal calls
+            if not r.url.path.endswith("/getUpdates"):
+                return httpx.Response(200, json={"ok": True, "result": True})
             calls += 1
             if calls == 1:
                 return httpx.Response(200, json={"ok": True, "result": []})
@@ -431,16 +440,51 @@ def test_long_poll_releases_on_shutdown_and_reports_optional_health():
     asyncio.run(run())
 
 
-def test_bootstrap_enables_only_configured_paper_commands_without_exposing_token():
+def test_bootstrap_enables_configured_commands_and_live_trading_only_with_its_own_switch():
     assert runtime(telegram_bot_token=BOT_TOKEN, telegram_allowed_user_id=str(USER_ID)).runner.telegram_commands is None
     settings = {"telegram_commands_enabled": True, "telegram_bot_token": BOT_TOKEN}
     invalid = runtime(**settings, telegram_allowed_user_id="-100123")
     assert invalid.runner.telegram_commands is None and not invalid.health.snapshot()["telegram_commands"]["ok"]
-    paper = runtime(**settings, telegram_allowed_user_id=str(USER_ID))
-    assert paper.runner.telegram_commands is not None
+    paper = runtime(**settings, telegram_allowed_user_id=str(USER_ID), telegram_live_commands_enabled=True)
+    assert paper.runner.telegram_commands is not None and not paper.runner.telegram_commands._live_trading
     assert BOT_TOKEN not in repr(paper.settings) and BOT_TOKEN not in str(paper.health.snapshot())
     creds = LiveCredentials(_env_file=None, binance_api_key="b", binance_api_secret="x",
                             bybit_api_key="y", bybit_api_secret="z")
     live = runtime(**live_kw(), **settings, telegram_allowed_user_id=str(USER_ID), credentials=creds)
-    assert live.runner.telegram_commands is None and "only in paper mode" in live.health.snapshot()["telegram_commands"]["detail"]
+    assert live.runner.telegram_commands is not None and not live.runner.telegram_commands._live_trading
     asyncio.run(live.aclose())
+    switched = runtime(**live_kw(), **settings, telegram_allowed_user_id=str(USER_ID), credentials=creds,
+                       telegram_live_commands_enabled=True)
+    assert switched.runner.telegram_commands._live_trading
+    asyncio.run(switched.aclose())
+
+
+def test_the_command_menu_is_set_for_the_operator_chat_only_and_its_failure_is_harmless(monkeypatch):
+    rig, opened = three_routes(monkeypatch)
+    fake = FakeTelegram([[message(rig.clock, "/help")]])
+    asyncio.run(telegram(rig, fake).run(fake.stop))
+    (action, data), *_ = fake.calls
+    assert action == "setMyCommands" and data["scope"] == {"type": "chat", "chat_id": USER_ID}
+    assert [c["command"] for c in data["commands"]] == ["open", "close", "trades", "pairs", "status", "pause",
+                                                       "resume", "flatten", "help"]
+    broken = FakeTelegram([[message(rig.clock, "/help")]])
+    broken.fail_menu = True
+    asyncio.run(telegram(rig, broken).run(broken.stop))
+    assert len(broken.replies) == 1 and broken.replies[0].startswith(PAPER)
+
+
+def test_shutdown_does_not_wait_for_a_close_that_the_stopped_trade_loops_cannot_finish():
+    async def run():
+        rig = Rig()
+        stop = asyncio.Event()
+        fake = FakeTelegram([])
+        commands = telegram(rig, fake, settle_seconds=60, poll_seconds=0.01)
+        commands._stop = stop
+        rig.engine.active["arb0001"] = SimpleNamespace(state=TradeState.EXITING)
+        waiting = asyncio.create_task(commands._settle("arb0001", lambda a: a is None))
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        stop.set()
+        assert await asyncio.wait_for(waiting, 1) is False
+
+    asyncio.run(run())

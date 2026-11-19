@@ -43,6 +43,18 @@ COIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 TRADE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 CALLBACK = re.compile(r"([0-9a-f]{12})\.(x|[0-9]{1,2})", re.ASCII)
 MODES = ("paper", "live")
+# The "/" menu Telegram shows in the operator's chat (setMyCommands, scoped to that one chat).
+MENU_COMMANDS = (
+    ("open", "open paper|live COIN: choose a route, tap to open"),
+    ("close", "close one trade now"),
+    ("trades", "open trades"),
+    ("pairs", "best routes, or /pairs COIN"),
+    ("status", "mode, new-trade switch, open trades, health"),
+    ("pause", "stop all new trades"),
+    ("resume", "allow new trades again"),
+    ("flatten", "emergency: close ALL trades"),
+    ("help", "every command"),
+)
 OPEN_USAGE = "Use /open paper COIN or /open live COIN, for example /open paper INIT. Nothing was opened."
 
 
@@ -101,6 +113,7 @@ class TelegramCommands:
         self._settle_seconds, self._poll_seconds = settle_seconds, poll_seconds
         self._menus: dict[str, _Menu] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._stop: asyncio.Event | None = None
         self._commands = {"start": self._help, "help": self._help, "status": self._status, "pairs": self._pairs,
                           "trades": self._trades, "open": self._open, "close": self._close, "pause": self._pause,
                           "resume": self._resume, "flatten": self._flatten}
@@ -463,21 +476,44 @@ class TelegramCommands:
             checks = list(dict.fromkeys(ENTRY_CHECK_MESSAGES.get(c, c.replace("_", " ")) for c in exc.checks))
             details = "\n" + "\n".join(f"• {check}" for check in checks[:5]) if checks else ""
             await self._reply(client, f"{label} not opened: {exc}{details}")
-        except (ExchangeError, *DB_OUTAGE_ERRORS):
-            await self._reply(client, f"{label}: exchange data or the database is unavailable. Check /trades before "
-                              "retrying.")
+        except ExchangeError as exc:  # e.g. a venue's pre-trade check: margin, an open position or order on the symbol
+            await self._reply(client, f"{label} not opened: {exc}. Check /trades before retrying.")
+        except DB_OUTAGE_ERRORS:
+            await self._reply(client, f"{label}: the database is unavailable. Check /trades before retrying.")
         except RuntimeError as exc:
             await self._reply(client, f"{label} entry stopped: {exc}. Check /trades before retrying.")
         except Exception as exc:  # noqa: BLE001 - report every outcome; never retry an entry automatically
             log.warning("Telegram open of %s could not finish (%s)", label, type(exc).__name__)
             await self._reply(client, f"{label}: the entry did not finish. Check /trades before retrying.")
         else:
-            if trade.state is TradeState.HEDGED_OPEN:
-                await self._reply(client, f"Opened {coin} {mode} trade {trade.id}.\nLong: {long}\nShort: {short}"
-                                  + self._ignored_note(getattr(trade, "rules_ignored", ())))
-            else:
-                await self._reply(client, f"{coin} {mode} entry did not complete ({trade.id}). "
-                                  f"{trade.gate_wait or 'Check /trades or the dashboard.'}")
+            await self._report_open(client, trade, mode, coin, long, short)
+
+    async def _report_open(self, client: httpx.AsyncClient, trade, mode: str, coin: str, long: str, short: str):
+        """Paper fills before the reply. A live entry sends its slices from the risk loop: say it started, wait for
+        it (bounded), then report what was really filled."""
+        live = mode == "live"
+        if live and trade.state is TradeState.ENTERING:
+            plan = trade.entry_plan
+            await self._reply(client, f"{coin} live entry {trade.id} started: {plan.slices} paired orders of up to "
+                              f"${plan.child_notional:,.0f} per leg, sent back to back now.\nLong: {long}\nShort: {short}")
+            if not await self._settle(trade.id, lambda a: a is None or a.state is not TradeState.ENTERING):
+                await self._reply(client, f"{coin} live entry {trade.id} is still running. Check /trades.")
+                return
+        ignored = self._ignored_note(getattr(trade, "rules_ignored", ()))
+        if trade.state is TradeState.HEDGED_OPEN:
+            filled = ""
+            if live:
+                done, planned = trade.entry_done, trade.entry_plan.slices
+                filled = f"\n{done} of {planned} paired orders filled" + (
+                    "." if done >= planned else "; the entry stopped early and keeps what it holds.")
+            await self._reply(client, f"Opened {coin} {mode} trade {trade.id}.\nLong: {long}\nShort: {short}"
+                              + filled + ignored)
+        elif trade.state is TradeState.CLOSED:
+            await self._reply(client, f"{coin} {mode} entry {trade.id} did not fill, so nothing is held. "
+                              f"{trade.gate_wait or ''}".rstrip())
+        else:
+            await self._reply(client, f"{coin} {mode} entry did not complete ({trade.id}, {trade.state.value}). "
+                              f"{trade.gate_wait or 'Check /trades or the dashboard.'}")
 
     async def _close(self, client, args, update_id, sent_at) -> None:
         if len(args) > 1 or (args and not TRADE_ID.fullmatch(args[0])):
@@ -504,7 +540,8 @@ class TelegramCommands:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settle_seconds
         while not done(self._scanner.engine.active.get(trade_id)):
-            if loop.time() >= deadline:
+            # On shutdown the trade loops stop, so nothing more can finish here: report "still running" at once.
+            if loop.time() >= deadline or (self._stop is not None and self._stop.is_set()):
                 return False
             await asyncio.sleep(self._poll_seconds)
         return True
@@ -615,8 +652,10 @@ class TelegramCommands:
     async def run(self, stop: asyncio.Event) -> None:
         """Telegram waits for updates independently of scanning, alerts and position management."""
         self._started_at = int(self._clock.now().timestamp())
+        self._stop = stop
         last_error = None
         async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
+            await self._set_menu(client)
             try:
                 await self._listen(client, stop, last_error)
             finally:
@@ -626,6 +665,15 @@ class TelegramCommands:
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _set_menu(self, client: httpx.AsyncClient) -> None:
+        """Best effort: the commands work without the menu, so a failure is logged (never the URL) and ignored."""
+        try:
+            await self._request(client, "setMyCommands", {
+                "commands": [{"command": name, "description": text} for name, text in MENU_COMMANDS],
+                "scope": {"type": "chat", "chat_id": self._user_id}}, timeout=5)
+        except _TelegramFailure as exc:
+            log.info("Telegram command menu not set: %s", exc)
 
     async def _listen(self, client: httpx.AsyncClient, stop: asyncio.Event, last_error: str | None) -> None:
         while not stop.is_set():

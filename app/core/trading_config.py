@@ -215,6 +215,8 @@ class TradingSettings(BaseSettings):
     telegram_chat_id: str | None = None
     telegram_commands_enabled: bool = False
     telegram_allowed_user_id: str | None = None  # private-chat sender; not inferred from the alert destination
+    # Real-money /open live from Telegram needs this too, on top of RUN_MODE=live and the live gate (section 0.5).
+    telegram_live_commands_enabled: bool = False
     # Lowest severity sent to Telegram (every alert is still stored and logged): info | warning | critical
     telegram_min_severity: Literal["info", "warning", "critical"] = "info"
 

@@ -637,7 +637,7 @@ function renderOverview() {
       current: last ? [last.live ? "Latest valuation" : "Last recorded close", signMoney(last.pnl), cls(last.pnl)] : null, empty: "The line starts when the first trade has a result."}));
    const open = (data.trades || []).filter(isOpen);
   setHTML($("ov-open"), open.length ? `<ul class="list">${open.map(t => { const m = t.money;
-     return `<li><span>${stateChip(t.state)}</span><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}" style="text-decoration:none;color:inherit"><span class="t">${esc(t.asset)}</span> <span class="muted">${esc(t.id)}</span><div class="d">${esc(t.long)} → ${esc(t.short)} · slices ${esc(t.entry_slices || "")}${t.shadow ? " · shadow research" : t.manual ? " · manual paper" : ""}</div></a>
+     return `<li><span>${stateChip(t.state)}</span><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}" style="text-decoration:none;color:inherit"><span class="t">${esc(t.asset)}</span> <span class="muted">${esc(t.id)}</span><div class="d">${esc(t.long)} → ${esc(t.short)} · slices ${esc(t.entry_slices || "")}${t.shadow ? " · shadow research" : t.manual ? ` · manual ${tradeMode(t).toLowerCase()}` : ""}</div></a>
       <span class="num ${cls(m.net)}" style="text-align:right">${signMoney(m.net)}<div class="d">${m.status === "unavailable" ? "price unavailable" : m.status === "last_known_prices" ? "last-known price" : "so far"}</div></span></li>`; }).join("")}</ul>`
      : data.trades ? empty("No open trades. The bot opens one only when an eligible pair passes its entry checks.", "hourglass") : skeleton(2));
    renderTopRoutes("ov-picks", data.entries);
@@ -714,7 +714,7 @@ function renderTrade() {
   const mm = d.money, tm = d.timing;
   setHTML($("td-head"), `<div class="view-head"><div><h1 id="h-trade" tabindex="-1">${esc(d.asset)} <span class="muted" style="font-weight:500">${esc(d.id)}</span></h1>
     <p>Long <b>${esc(d.long)}</b> → short <b>${esc(d.short)}</b> · ${money(d.target_per_leg_usd, 0)} per side at ${esc(d.leverage)}x</p></div>
-     <div class="status">${stateChip(d.state)}${d.shadow ? `<span class="chip warn">${icon("magnifying-glass")}Shadow research</span>` : `<span class="chip info">${icon("shield-check")}${d.manual ? "Manual paper" : `${tradeMode(d)} · profit-gated`}</span>`}</div></div>`);
+     <div class="status">${stateChip(d.state)}${d.shadow ? `<span class="chip warn">${icon("magnifying-glass")}Shadow research</span>` : `<span class="chip info">${icon("shield-check")}${d.manual ? `Manual ${tradeMode(d).toLowerCase()}` : `${tradeMode(d)} · profit-gated`}</span>`}</div></div>`);
   const entry = d.entry_progress || {}, processed = entry.processed ?? d.slices.filter(s => s.phase === "entry").length,
     filled = entry.filled ?? d.slices.filter(s => s.phase === "entry" && s.status === "FILLED").length,
     planned = entry.planned ?? d.entry_plan?.slices;
@@ -795,7 +795,7 @@ function entryReason(d) {
   let reason = "The original entry checks were not saved, so the exact admission reason is unavailable.";
   if (checks.length) {
     if (d.shadow) reason = "Opened as a shadow research trial to observe this pair with simulated money. " + (waived.length ? `The normal requirement for ${waived.map(label).join(", ").toLowerCase()} was not met and was treated as a research-only override. ` : "Shadow mode can bypass the normal net-edge and portfolio gates. ") + (blocked.length ? "Some saved checks did not pass; see the full list below." : "Every other recorded entry check passed.");
-    else if (d.manual) reason = `An operator opened this trade by hand from ${m.manual_source === "telegram" ? "Telegram" : "Market"}. Manual trades skip the strategy rules: a check below that did not pass was not enforced. Only safety checks can stop a manual trade.`;
+    else if (d.manual) reason = `An operator opened this ${tradeMode(d).toLowerCase()} trade by hand from ${m.manual_source === "telegram" ? "Telegram" : "Market"}. Manual trades skip the strategy rules: a check below that did not pass was not enforced. Only safety checks can stop a manual trade.`;
     else reason = blocked.length || waived.length ? "Opened as a profit-gated trade; see the full list of recorded checks below." : "Opened as a profit-gated trade because every recorded entry check passed.";
   }
   const kv = (l, v) => `<dt>${l}</dt><dd>${v}</dd>`, netRate = m.net_funding_per_hour == null ? null : Number(m.net_funding_per_hour);
@@ -806,7 +806,7 @@ function entryReason(d) {
   const a14rows = (a14?.legs || []).map(f => kv(`${f.leg === "long" ? "Long" : "Short"} on ${esc(f.venue)}`, f.mean_rate_per_hour_pct == null ? "not available" : `${fmt(f.mean_rate_per_hour_pct, 6)}% / h · ${fmt(f.mean_apr_pct, 2)}% APR`)).join("");
   const crossChecked = ["long", "short"].every(r => checks.some(c => c.name === r + "_funding_rate_matches" && c.passed));
   return `<div class="grid cols-2"><div class="card"><h2 style="margin-bottom:10px">Why this trade opened</h2>
-        <span class="chip ${d.shadow ? "warn" : "info"}">${icon(d.shadow ? "magnifying-glass" : "shield-check")}${d.shadow ? (waived.some(c => c.name === "expected_net_edge") ? "Shadow research · profitability gate bypassed" : "Shadow research trial") : d.manual ? "Manual paper" : `${tradeMode(d)} · profit-gated`}</span>
+        <span class="chip ${d.shadow ? "warn" : "info"}">${icon(d.shadow ? "magnifying-glass" : "shield-check")}${d.shadow ? (waived.some(c => c.name === "expected_net_edge") ? "Shadow research · profitability gate bypassed" : "Shadow research trial") : d.manual ? `Manual ${tradeMode(d).toLowerCase()}` : `${tradeMode(d)} · profit-gated`}</span>
        <p style="margin:12px 0;font-size:.92rem">${esc(reason)}</p><p class="note" style="margin:0 0 12px">Recorded at admission (${dt(d.opened_at)} UTC). These are entry-time values, not current rates.</p>
       <dl class="kv">${kv("Net funding spread at entry", netRate == null ? "not recorded" : `${fmt(netRate * 100, 6)}% / h · ${fmt(netRate * 100 * 8760, 2)}% APR before costs`)}
         ${kv("Expected edge after costs", m.expected_net_edge_bps == null ? "not recorded" : `${fmt(m.expected_net_edge_bps, 2)} bps${req ? ` · normal requirement ${esc(req)}` : ""}`)}
@@ -819,7 +819,7 @@ function entryReason(d) {
         ${kv("Executable entry spread", m.entry_spread_pct == null ? "not recorded" : `${fmt(m.entry_spread_pct, 4)}%`)}
          ${s.mean_funding_apr_pct == null ? "" : kv("7-day average funding spread", `${fmt(s.mean_funding_apr_pct, 2)}% APR${s.selection_metric === "mean" ? " · selection metric" : ""}`)}
          ${s.median_funding_apr_pct == null ? "" : kv("7-day median funding spread", `${fmt(s.median_funding_apr_pct, 2)}% APR${s.selection_metric === "median" ? " · ranking metric" : ""}`)}
-        ${d.manual ? kv("Entry plan", `Immediate batch · ${d.entry_plan?.slices ?? "n/a"} paired orders`) : s.twap_entry_duration_minutes == null ? "" : kv("Entry plan", `${fmt(s.twap_entry_duration_minutes / 60, 0)} h TWAP · ${d.entry_plan?.slices ?? "n/a"} slices per leg`)}</dl></div>
+        ${d.manual ? kv("Entry plan", `${d.run_mode === "live" ? "Back-to-back live orders" : "Immediate batch"} · ${d.entry_plan?.slices ?? "n/a"} paired orders`) : s.twap_entry_duration_minutes == null ? "" : kv("Entry plan", `${fmt(s.twap_entry_duration_minutes / 60, 0)} h TWAP · ${d.entry_plan?.slices ?? "n/a"} slices per leg`)}</dl></div>
     <div class="stack"><div class="card"><h2 style="margin-bottom:6px">14-day average funding (at entry)</h2>
       ${a14 ? `<p class="note" style="margin:0 0 10px">${a14.start && a14.end ? `${dt(a14.start)} → ${dt(a14.end)} · ` : ""}saved hourly history, annualised, before fees and slippage.</p>
         ${a14rows ? `<dl class="kv">${a14rows}${kv("Net spread (short − long)", a14.available ? `<span class="${cls(a14.net_apr_pct)}">${fmt(a14.net_rate_per_hour_pct, 6)}% / h · ${fmt(a14.net_apr_pct, 2)}% APR</span>` : "not available")}</dl>` : ""}

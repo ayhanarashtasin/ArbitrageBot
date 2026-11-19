@@ -29,7 +29,7 @@ from app.execution.pair_executor import Leg, PairExecutor, SliceRefused, SliceRe
 from app.execution.live import LiveVenue
 from app.execution.paper import PaperVenue
 from app.execution.twap import TwapPlan, make_exit_plan, make_lot_entry_plan
-from app.execution.venue_provider import PaperVenueProvider, UnsupportedVenue, VenueProvider
+from app.execution.venue_provider import LiveVenueProvider, PaperVenueProvider, UnsupportedVenue, VenueProvider
 from app.market_data.volatility import candles_needed, entry_allowed, low_vol_score
 from app.market_data.earnings import CRYPTO, EarningsCalendar, asset_class
 from app.notifications.notifier import Notifier
@@ -164,6 +164,9 @@ DISCONNECT_REALERT = timedelta(minutes=10)
 _OBSERVATION_FAILURES = ("_venue_unreachable", "equity_unknown")
 # The operator's /close waits at most this long for the trade's current step (an order in flight) to finish.
 MANUAL_CLOSE_LOCK_SECONDS = 30
+# A manual LIVE entry sends its $100 slices back to back. One that cannot finish in this time (books too thin to absorb
+# a slice, a venue refusing orders, entries paused) ends early and keeps what it holds, hedged.
+MANUAL_LIVE_ENTRY_LIMIT = timedelta(minutes=5)
 
 
 class ManualCloseRefused(RuntimeError):
@@ -268,6 +271,21 @@ class TradeEngine:
     def supports_manual_paper(self) -> bool:
         return self.params.run_mode == "paper" and isinstance(self.provider, PaperVenueProvider)
 
+    @property
+    def supports_manual_live(self) -> bool:
+        return self.params.run_mode == "live" and isinstance(self.provider, LiveVenueProvider)
+
+    async def open_manual_live(self, pair: PairAnalytics, decision_context: dict[str, Any], *,
+                               still_eligible: Callable[[], bool]) -> ActiveTrade:
+        """The operator's real-money trade (project.md section 84): the normal paired entry in $100 slices with every
+        slice due now, sent by the risk loop. The strategy's gates, loss guards and portfolio limits are skipped; the
+        kill switch, one trade per coin, the venues' readiness and every safety check of an order are not."""
+        if not self.supports_manual_live:
+            raise RuntimeError("Manual live entry needs a bot running in live mode.")
+        async with self._admission_lock:
+            return await self._open_trade(pair, decision_context, shadow=False, still_eligible=still_eligible,
+                                          manual_live=True)
+
     async def open_manual_paper(self, pair: PairAnalytics, decision_context: dict[str, Any],
                                 entry: InstantPaperEntry, *, still_eligible: Callable[[], bool]) -> ActiveTrade:
         """A verified paper entry is attempted here and now. It never queues future increases in exposure."""
@@ -286,10 +304,12 @@ class TradeEngine:
 
     async def _open_trade(self, pair: PairAnalytics, decision_context: dict[str, Any], *, shadow: bool,
                           still_eligible: Callable[[], bool] | None,
-                          instant: InstantPaperEntry | None = None) -> ActiveTrade:
+                          instant: InstantPaperEntry | None = None, manual_live: bool = False) -> ActiveTrade:
         # A manual trade is the operator's decision (project.md section 84): the kill switch, the one-trade-per-coin
         # rule and every safety check still apply, but not the strategy's loss guards or portfolio limits.
-        manual = instant is not None
+        manual = instant is not None or manual_live
+        if instant is not None and manual_live:
+            raise ValueError("a manual trade is either a paper batch or a live entry")
         self._require_entries_allowed(still_eligible)
         if shadow and self.params.run_mode != "paper":
             raise RuntimeError("shadow trades are paper-only")
@@ -320,7 +340,7 @@ class TradeEngine:
                 raise ExchangeRequestError(f"{pair.asset}: both order books are empty; cannot size the entry")
             try:
                 plan = make_lot_entry_plan(p.target_notional_per_leg_usd, p.twap_max_child_notional_usd,
-                                           p.twap_entry_duration_minutes, now,
+                                           0 if manual_live else p.twap_entry_duration_minutes, now,
                                            lot=common_lot(long_leg.meta.qty_step, short_leg.meta.qty_step),
                                            price=max(prices))
             except ValueError as exc:
@@ -345,8 +365,9 @@ class TradeEngine:
             raise RuntimeError("The exchange quotes expired before entry. Try again for fresh quotes.")
         plan_context = {"slices": plan.slices, "child": plan.child_notional, "interval_s": plan.interval.total_seconds(),
                         "slice_qty": [str(q) for q in plan.slice_qty or ()]}
-        instant_context = ({"manual": True, "manual_mode": p.run_mode, "entry_plan": plan_context}
-                           if instant is not None else {})
+        instant_context = {"manual": True, "manual_mode": p.run_mode} if manual else {}
+        if instant is not None:
+            instant_context["entry_plan"] = plan_context  # a live entry saves its plan below, like any other
         self.repo.create_trade(
             id=trade_id, asset=pair.asset, run_mode=p.run_mode, long_venue=pair.long_leg.venue_name,
             short_venue=pair.short_leg.venue_name, long_symbol=long_leg.meta.symbol,
@@ -364,7 +385,7 @@ class TradeEngine:
         active = ActiveTrade(trade_id, pair.asset, executor, now, plan, EdgeDecayMonitor(p), long_eq, short_eq,
                                asset_class=decision_context.get("asset_class"),
                                median_net_funding_per_hour_7d=pair.stats.median / 100 if pair.stats else None,
-                               state=S.ENTERING, pair=pair, shadow=shadow, manual=instant is not None)
+                               state=S.ENTERING, pair=pair, shadow=shadow, manual=manual, manual_live=manual_live)
         active.unresolved = executor.pending_orders
         self._restore_economics(active, decision_context)
         # Holding the new trade's step lock keeps the runner from racing the immediate attempt.
@@ -373,7 +394,8 @@ class TradeEngine:
             self.repo.acquire_lease(trade_id, self.owner)
             if instant is None:
                 self.repo.merge_context(trade_id, entry_plan=plan_context)
-            mode = " immediately (manual paper)" if active.manual else f" over {p.twap_entry_duration_minutes} min"
+            mode = (" immediately (manual paper)" if instant is not None else " now, back to back (manual live)"
+                    if manual_live else f" over {p.twap_entry_duration_minutes} min")
             await self.notifier.alert(
                 "entry_started", f"{pair.asset} long {pair.long_leg.venue_name} / short {pair.short_leg.venue_name}: "
                 f"{plan.slices} slices of {plan.qty_for(0)} (about ${plan.child_notional:.2f}) on EACH leg{mode}",
@@ -950,13 +972,15 @@ class TradeEngine:
         return None
 
     def _entry_overdue(self, active: ActiveTrade, now: datetime) -> str | None:
+        if active.manual_live:
+            return "manual_entry_time_limit" if now - active.opened_at >= MANUAL_LIVE_ENTRY_LIMIT else None
         return "entry_time_limit" if now - active.opened_at >= timedelta(hours=self.params.max_entry_hours) else None
 
     async def _entry_step(self, active: ActiveTrade, obs: Observation | None = None) -> None:
         now = self.clock.now()
         if active.unresolved:
             return  # entry work is paused until every order's state is known; risk management continues
-        if active.manual:
+        if active.manual and not active.manual_live:
             # The sole simulated entry attempt belongs to the HTTP request. Recovery may only unwind it.
             await self._stop_manual_entry(active)
             await self._run_exit(active)
@@ -977,13 +1001,14 @@ class TradeEngine:
                     await self._finish_entry(active)
             return
         planned = plan.child_notional
-        if (reason := self.admission_block(active.asset, shadow=active.shadow)):
+        # A manual live entry (the operator's decision, section 84) skips the strategy's loss guards and slice gates.
+        if not active.manual and (reason := self.admission_block(active.asset, shadow=active.shadow)):
             if active.gate_wait != reason:
                 self.repo.audit("entry_slice_waiting", {"slice": active.entry_done, "reason": reason}, active.id)
                 await self.notifier.alert("entry_paused", f"entry guard waits: {reason}", trade_id=active.id)
             active.gate_wait = reason
             return
-        if self.params.entry_slice_gates and obs is not None:
+        if self.params.entry_slice_gates and obs is not None and not active.manual:
             if active.gate_next_check is not None and now < active.gate_next_check:
                 return  # waiting: re-check on the 1-minute cadence, not every cycle
             try:
@@ -1010,7 +1035,8 @@ class TradeEngine:
         if not self.kill.entries_allowed:
             return  # a pause/flatten may have arrived while the gate was awaiting market data
         try:
-            res = await active.executor.entry_slice(idx, planned, quantity=plan.qty_for(idx))
+            res = await active.executor.entry_slice(idx, planned, quantity=plan.qty_for(idx),
+                                                    enforce_slippage=not active.manual)
         except SliceTooSmall:
             self.repo.record_slice(active.id, "entry", idx, planned, "SKIPPED_TOO_SMALL")
             active.entry_done += 1
@@ -1559,6 +1585,8 @@ class TradeEngine:
         active.asset_class = (row.context or {}).get("asset_class")
         active.shadow = bool((row.context or {}).get("shadow"))
         active.manual = bool((row.context or {}).get("manual"))
+        # Trades saved before live manual entry existed are paper batches: their recovery only ever unwinds.
+        active.manual_live = active.manual and (row.context or {}).get("manual_mode") == "live"
         pair_data = (row.context or {}).get("zero_delta")
         active.pair = PairAnalytics.model_validate(pair_data) if pair_data else None
         self._restore_economics(active, row.context or {})

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 
 import httpx
@@ -110,6 +111,18 @@ def test_telegram_delivery_and_failure_never_expose_the_token(caplog):
     n = Notifier(repo, telegram_enabled=True, bot_token="123:TOKEN", chat_id="42", transport=httpx.MockTransport(handler))
     asyncio.run(raise_and_send(n, "trade_closed", "done", trade_id=None))
     assert repo.alerts()[0].delivered and "123:TOKEN" in sent[0]  # the token is only ever in the request itself
+
+    bodies = []
+
+    def keep(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True})
+
+    tagged = Notifier(repo, telegram_enabled=True, bot_token="123:TOKEN", chat_id="42", mode="live",
+                      transport=httpx.MockTransport(keep))
+    asyncio.run(raise_and_send(tagged, "trade_closed", "done", trade_id="arb0007"))
+    assert bodies == ["[LIVE] ℹ️ trade_closed (arb0007)\ndone"]  # Telegram says which money; the stored text doesn't
+    assert repo.alerts()[-1].message == "done"
 
     def failing(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("no route", request=request)

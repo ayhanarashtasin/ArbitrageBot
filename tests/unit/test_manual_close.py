@@ -99,6 +99,7 @@ def test_close_from_telegram_lists_trades_closes_on_tap_and_reports_the_result()
     rig, active = opened_trade()
     fake = FakeTelegram([[message(rig.clock, "/close", update_id=1), message(rig.clock, "/close arb9", update_id=2)],
                          tap("Close arb0001", update_id=3)])
+    fake.hold = lambda: rig.repo.get_trade(active.id).state != "CLOSED"
     commands = telegram(rig, fake, settle_seconds=10, poll_seconds=0.01)
 
     async def run():

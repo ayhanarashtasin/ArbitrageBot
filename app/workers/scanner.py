@@ -393,9 +393,12 @@ class Scanner:
         return evaluate_entry(pair, long_data, short_data, vol, self.params, now=self.clock.now(),
                                zero_delta_age_seconds=zd_age_seconds, earnings_block=block)
 
-    def _require_manual_paper(self) -> None:
-        if self.params.run_mode != "paper" or not self.engine.supports_manual_paper:
-            raise ManualEntryRejected("Manual entry is available only in paper mode.")
+    def _require_manual(self, *, paper_only: bool = False) -> None:
+        """Manual trades exist in the bot's own mode only: simulated in paper mode, real orders in live mode."""
+        live = self.params.run_mode == "live" and self.engine.supports_manual_live
+        if not (self.params.run_mode == "paper" and self.engine.supports_manual_paper) and (paper_only or not live):
+            raise ManualEntryRejected("Manual entry is available only in paper mode." if paper_only else
+                                      "Manual entry needs a paper or live trade engine.")
         if self.stopping:
             raise ManualEntryRejected("The bot is shutting down. Nothing was opened.")
 
@@ -407,27 +410,36 @@ class Scanner:
 
     async def open_route(self, asset: str, long: str, short: str, *, request: dict) -> ActiveTrade:
         """Open exactly the route the operator chose (coin, long venue, short venue) as published in the current
-        Market. The Market is republished every sweep, so the route is found again by its venues, never by rank."""
-        self._require_manual_paper()
+        Market, in the bot's own mode. The Market is republished every sweep, so the route is found again by its
+        venues, never by rank."""
+        self._require_manual()
         for opportunity_id, route in self._market_routes.items():
             pair = route.pair
             if (pair.asset, pair.long_leg.venue_name, pair.short_leg.venue_name) == (asset, long, short):
-                return await self.open_market_paper(opportunity_id, request=request)
+                return await self._open_manual_once(opportunity_id, request)
         raise ManualEntryRejected(f"Long {long} / Short {short} is no longer in the current Market. Nothing was opened.")
 
     async def open_market_paper(self, opportunity_id: str, *, request: dict | None = None) -> ActiveTrade:
-        """Revalidate the exact published pair and attempt it now, independently of the auto-entry queue."""
-        self._require_manual_paper()
-        if self._manual_entry_lock.locked():
-            raise ManualEntryRejected("Another manual paper entry is being checked. Try again when it finishes.")
-        async with self._manual_entry_lock:
-            return await self._open_market_paper(opportunity_id, request or {"source": "dashboard"})
+        """Market's Open Trade button: revalidate the exact published pair and attempt it now, in paper mode only."""
+        self._require_manual(paper_only=True)
+        return await self._open_manual_once(opportunity_id, request or {"source": "dashboard"})
 
-    async def _open_market_paper(self, opportunity_id: str, request: dict) -> ActiveTrade:
+    async def _open_manual_once(self, opportunity_id: str, request: dict) -> ActiveTrade:
+        if self._manual_entry_lock.locked():
+            raise ManualEntryRejected("Another manual entry is being checked. Try again when it finishes.")
+        async with self._manual_entry_lock:
+            return await self._open_manual(opportunity_id, request)
+
+    async def _open_manual(self, opportunity_id: str, request: dict) -> ActiveTrade:
+        """The operator's trade on one published route (project.md section 84). Fresh exchange data is read first;
+        only MANUAL_SAFETY_CHECKS can stop it. Paper fills both legs here and now from the quoted books; live sends
+        the normal paired $100 slices back to back through the risk loop."""
         route = self._market_routes.get(opportunity_id)
         if route is None:
             raise ManualEntryRejected("This opportunity is no longer in the current Market snapshot. Refresh Market.")
         pair = route.pair
+        live = self.params.run_mode == "live"
+        nothing = "No orders were sent." if live else "No paper orders were sent."
 
         def age() -> float:
             return (self.clock.now() - route.provider_time).total_seconds()
@@ -449,34 +461,39 @@ class Scanner:
             async with asyncio.timeout(20):
                 evidence = await self._verification_data(pair, fallback_class=route.asset_class)
         except TimeoutError:
-            raise ManualEntryRejected("Exchange checks timed out. No paper orders were sent.") from None
+            raise ManualEntryRejected(f"Exchange checks timed out. {nothing}") from None
         if evidence is None:
-            raise ManualEntryRejected("Fresh exchange data is unavailable. No paper orders were sent.")
+            raise ManualEntryRejected(f"Fresh exchange data is unavailable. {nothing}")
         if not eligible():
             raise ManualEntryRejected("The Market changed during the entry check. Nothing was opened.")
         long, short, vol, block = evidence
         now = self.clock.now()
-        try:
-            entry = plan_instant_entry(self.params, now, books=(long.book, short.book), metas=(long.meta, short.meta),
-                                       funding=(long.funding, short.funding))
-        except ValueError as exc:
-            raise ManualEntryRejected(str(exc)) from exc
+        entry = None
+        if not live:
+            try:
+                entry = plan_instant_entry(self.params, now, books=(long.book, short.book),
+                                           metas=(long.meta, short.meta), funding=(long.funding, short.funding))
+            except ValueError as exc:
+                raise ManualEntryRejected(str(exc)) from exc
         decision = evaluate_entry(pair, long, short, vol, self.params, now=now, zero_delta_age_seconds=age(),
-                                  earnings_block=block, instant_plan=entry.plan)
-        decision.metrics["entry_source"] = "manual_paper"
+                                  earnings_block=block, instant_plan=None if entry is None else entry.plan)
+        source = "manual_live" if live else "manual_paper"
+        decision.metrics["entry_source"] = source
         decision.metrics["manual_source"] = request["source"]
         failed = [c.name for c in decision.checks if not c.passed and c.blocking != "info"]
         unsafe = [name for name in failed if name in MANUAL_SAFETY_CHECKS]
         if unsafe:
             self._record(pair, decision, None)
-            raise ManualEntryRejected("Safety checks did not pass. No paper orders were sent.", checks=unsafe)
+            raise ManualEntryRejected(f"Safety checks did not pass. {nothing}", checks=unsafe)
         ignored = [name for name in failed if name not in MANUAL_SAFETY_CHECKS]
 
-        active = await self.engine.open_manual_paper(pair, {
-            "asset_class": route.asset_class, "manual_opportunity_id": opportunity_id, "manual_request": request,
-            "decision": {"outcome": decision.outcome.value, "admitted_as": "manual_paper", "rules_ignored": ignored,
-                         "metrics": decision.metrics, "checks": [c.__dict__ for c in decision.checks]},
-        }, entry, still_eligible=eligible)
+        context = {"asset_class": route.asset_class, "manual_opportunity_id": opportunity_id, "manual_request": request,
+                   "decision": {"outcome": decision.outcome.value, "admitted_as": source, "rules_ignored": ignored,
+                                "metrics": decision.metrics, "checks": [c.__dict__ for c in decision.checks]}}
+        if live:
+            active = await self.engine.open_manual_live(pair, context, still_eligible=eligible)
+        else:
+            active = await self.engine.open_manual_paper(pair, context, entry, still_eligible=eligible)
         active.rules_ignored = tuple(ignored)
         from app.persistence.models import ZeroDeltaObservation
         await self.repo.offload(self.repo.record_many, [
@@ -484,7 +501,7 @@ class Scanner:
                 funding_apr=obs.funding_apr, normalized_funding_rate_per_hour=obs.normalized_funding_rate_per_hour))
             for venue, observations in route.histories.items() for obs in observations
         ])
-        self.repo.audit("manual_paper_entry", {**request, "opportunity_id": opportunity_id, "state": active.state.value},
+        self.repo.audit(f"{source}_entry", {**request, "opportunity_id": opportunity_id, "state": active.state.value},
                         active.id)
         return active
 
@@ -597,7 +614,7 @@ class Scanner:
         for pair in rank(pairs, "mean")[:MARKET_DISPLAY_LIMIT]:
             tradable = self._tradable(pair)
             report.top_pairs.append(dict(self._pair_row(pair), asset=asset, executable=tradable))
-            if not tradable or self.params.run_mode != "paper":
+            if not tradable:  # live mode: only venues with ready live clients are tradable (execution_venue)
                 continue
             legs = pair.long_leg, pair.short_leg
             at = analysis.received_at
