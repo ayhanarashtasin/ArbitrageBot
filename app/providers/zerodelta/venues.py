@@ -8,6 +8,7 @@ is preset as HIP3.
 """
 
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 
 
@@ -20,6 +21,16 @@ class VenueType(StrEnum):
 
 def venue_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+class VenueAllowlist:
+    """Exact venue scope for new discovery. An empty configuration preserves the full source universe."""
+
+    def __init__(self, names: Iterable[str] = ()):
+        self._keys = frozenset(venue_key(name) for name in names)
+
+    def __call__(self, name: str) -> bool:
+        return not self._keys or venue_key(name) in self._keys
 
 
 _CEX = [

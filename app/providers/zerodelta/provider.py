@@ -39,7 +39,7 @@ from .models import (
 )
 from .normalizer import apr_to_per_hour
 from .parser import parse_dash_response
-from .venues import VenueRegistry, VenueType, database_venue_name, venue_key
+from .venues import VenueAllowlist, VenueRegistry, VenueType, database_venue_name, venue_key
 
 MAX_HOURLY_DAYS = int(HISTORY_WINDOW.rstrip("d"))  # the hourly chart holds about 14 days
 
@@ -50,6 +50,7 @@ class ZeroDeltaProvider:
         self._settings = settings
         self._client = client
         self._registry = VenueRegistry(settings.venue_types)
+        self._venue_allowed = VenueAllowlist(settings.allowed_venues)
         self._postgres = postgres_client
         self._now = now or (lambda: datetime.now(UTC))
         self.summary_batch: SummaryBatch | None = None
@@ -86,6 +87,9 @@ class ZeroDeltaProvider:
                 coin, exchange = str(row["coin"]).strip().upper(), str(row["exchange"]).strip()
                 if not coin or not exchange or row["coin"] is None or row["exchange"] is None:
                     raise ZeroDeltaParseError("missing market identity")
+                name = database_venue_name(exchange, self._settings.db_venue_names)
+                if not self._venue_allowed(name):
+                    continue
                 key = (coin, exchange)
                 if key in seen:
                     raise ZeroDeltaParseError("duplicate coin/exchange summary: market identity is ambiguous")
@@ -97,7 +101,7 @@ class ZeroDeltaProvider:
                 windows = {n: number(row.get(n), nullable=True) for n in
                            ("avg_apr", "avg_apr_24h", "avg_apr_3d", "avg_apr_7d", "avg_apr_30d", "avg_apr_90d")}
                 markets.append(SummaryMarket(coin=coin, exchange=exchange,
-                    venue_name=database_venue_name(exchange, self._settings.db_venue_names), avg_volume_usd=volume,
+                    venue_name=name, avg_volume_usd=volume,
                     avg_open_interest_usd=None if oi is None else oi * multiplier,
                     avg_apr_7d=windows["avg_apr_7d"], apr_windows=windows))
             except (KeyError, ZeroDeltaParseError) as exc:
@@ -106,7 +110,7 @@ class ZeroDeltaProvider:
         duplicates = {k for k, count in counts.items() if count > 1}
         markets = [m for m in markets if (m.coin, m.exchange) not in duplicates]
         if not markets:
-            raise ZeroDeltaParseError("database summary contains no valid markets")
+            raise ZeroDeltaParseError("database summary contains no valid markets within the configured venue scope")
         # Upstream samples arrive around HH:59. At next HH:05 the preceding hour is complete;
         # asking for the still-forming hour would reject every otherwise-current market.
         boundary = hour(received) - timedelta(hours=1)
@@ -250,6 +254,7 @@ class ZeroDeltaProvider:
         received_at: datetime | None = None,
         days: int | None = None,
         keep_days: int | None = None,
+        extra_venues=(),
     ) -> AssetAnalysis:
         """Turn one raw Dash response into snapshots, coverage, eligibility and windowed history.
 
@@ -263,6 +268,16 @@ class ZeroDeltaProvider:
             raise ValueError(f"hourly history covers at most {MAX_HOURLY_DAYS} days, asked for {keep_days}")
         received_at = received_at or datetime.now(UTC)
         parsed = parse_dash_response(payload, asset, received_at, self._registry)
+        # Do not trust a response to honor its request filters. Audit-only extras retain old frozen picks' history;
+        # generate_pairs independently enforces the configured scope before any new candidate can be selected.
+        extra = {venue_key(name) for name in extra_venues}
+
+        def allowed(name: str) -> bool:
+            return self._venue_allowed(name) or venue_key(name) in extra
+
+        parsed.snapshots = [s for s in parsed.snapshots if allowed(s.venue_name)]
+        parsed.series = {name: pts for name, pts in parsed.series.items() if allowed(name)}
+        parsed.issues = [i for i in parsed.issues if i.venue is None or allowed(i.venue)]
         issues: list[ParseIssue] = list(parsed.issues)
 
         series_by_key = {venue_key(name): (name, pts) for name, pts in parsed.series.items()}
@@ -353,9 +368,11 @@ class ZeroDeltaProvider:
             if not self._settings.min_lookback_days <= days <= keep_days <= MAX_HOURLY_DAYS:
                 raise ValueError("database analysis requires 7-14 days")
             return await self._database_asset(asset, days, keep_days, exchanges, symbols)
-        payload = await self._get_client().post_dash(asset_payload(asset, self._settings))
+        extra_venues = tuple(exchanges or ())
+        payload = await self._get_client().post_dash(asset_payload(asset, self._settings, extra_venues=extra_venues))
         # Parsing 14 days of hourly history for ~30 venues takes 60-120 ms for a big coin: done off the event loop.
-        return await asyncio.to_thread(self.analyze_response, payload, asset, days=days, keep_days=keep_days)
+        return await asyncio.to_thread(self.analyze_response, payload, asset, days=days, keep_days=keep_days,
+                                       extra_venues=extra_venues)
 
     async def list_assets(self) -> list[AssetInfo]:
         """Every coin Zero Delta lists (its coin table), most liquid first."""

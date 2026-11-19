@@ -9,6 +9,7 @@ from typing import Any
 from app.core.config import ZeroDeltaSettings
 
 from .exceptions import ZeroDeltaConfigError
+from .venues import VenueAllowlist, database_venue_name, venue_key
 
 # Exchange keys the capture tooling sent for the "all exchanges" view.
 KNOWN_EXCHANGE_KEYS = [
@@ -24,15 +25,24 @@ KNOWN_EXCHANGE_KEYS = [
 HISTORY_WINDOW = "14d"  # the hourly chart window used by the captured requests
 
 
+def exchange_keys(settings: ZeroDeltaSettings, extra_venues=()) -> list[str]:
+    """Restrict captured exchange keys; explicit extras are for frozen-pick assessment, never new selection."""
+    allowed = VenueAllowlist(settings.allowed_venues)
+    extra = {venue_key(name) for name in extra_venues}
+    return [key for key in KNOWN_EXCHANGE_KEYS
+            if allowed(database_venue_name(key)) or venue_key(database_venue_name(key)) in extra]
+
+
 def _auth_store(settings: ZeroDeltaSettings) -> dict[str, Any]:
     if settings.user_id is None:
         raise ZeroDeltaConfigError("ZERO_DELTA_USER_ID is not set")
     return {"is_authenticated": True, "user_id": settings.user_id, "is_pro": True}
 
 
-def asset_payload(asset: str, settings: ZeroDeltaSettings) -> dict[str, Any]:
+def asset_payload(asset: str, settings: ZeroDeltaSettings, *, extra_venues=()) -> dict[str, Any]:
     """Venue table + per-venue hourly/daily APR series for one asset."""
     changed = ["store-selected-coin.data", "show-hourly.value", "exchange-dropdown.value"]
+    exchanges = exchange_keys(settings, extra_venues)
     return {
         "output": "..apr-graph.figure...store-latest-hourly.data...store-best-combo.data..",
         "outputs": [
@@ -42,7 +52,7 @@ def asset_payload(asset: str, settings: ZeroDeltaSettings) -> dict[str, Any]:
         ],
         "inputs": [
             {"id": "store-selected-coin", "property": "data", "value": asset.upper()},
-            {"id": "store-applied-exchanges", "property": "data", "value": KNOWN_EXCHANGE_KEYS},
+            {"id": "store-applied-exchanges", "property": "data", "value": exchanges},
             {"id": "store-applied-volume", "property": "data", "value": 1},
             {"id": "show-hourly", "property": "value", "value": ["hourly"]},
             {
@@ -53,7 +63,7 @@ def asset_payload(asset: str, settings: ZeroDeltaSettings) -> dict[str, Any]:
             {"id": "leverage-slider", "property": "value", "value": 2},
             {"id": "fixed-leg-dropdown", "property": "value", "value": None},
             {"id": "best-combo-window", "property": "value", "value": HISTORY_WINDOW},
-            {"id": "exchange-dropdown", "property": "value", "value": KNOWN_EXCHANGE_KEYS},
+            {"id": "exchange-dropdown", "property": "value", "value": exchanges},
             {"id": "store-auth-session", "property": "data", "value": _auth_store(settings)},
             {"id": "store-apr-chart-window", "property": "data", "value": HISTORY_WINDOW},
         ],
@@ -69,6 +79,7 @@ def coin_table_payload(settings: ZeroDeltaSettings, selected_coin: str = "BTC") 
     the older capture request left it out and now gets HTTP 500.
     """
     changed = ["store-applied-exchanges.data"]
+    exchanges = exchange_keys(settings)
     return {
         "output": "..coin-table.rowData...coin-table.selectedRows..",
         "outputs": [
@@ -76,12 +87,12 @@ def coin_table_payload(settings: ZeroDeltaSettings, selected_coin: str = "BTC") 
             {"id": "coin-table", "property": "selectedRows"},
         ],
         "inputs": [
-            {"id": "store-applied-exchanges", "property": "data", "value": KNOWN_EXCHANGE_KEYS},
+            {"id": "store-applied-exchanges", "property": "data", "value": exchanges},
             {"id": "store-applied-volume", "property": "data", "value": 1},
             {"id": "leverage-slider", "property": "value", "value": 2},
             {"id": "fixed-leg-dropdown", "property": "value", "value": None},
             {"id": "best-combo-window", "property": "value", "value": HISTORY_WINDOW},
-            {"id": "exchange-dropdown", "property": "value", "value": KNOWN_EXCHANGE_KEYS},
+            {"id": "exchange-dropdown", "property": "value", "value": exchanges},
             {"id": "store-auth-session", "property": "data", "value": _auth_store(settings)},
         ],
         "state": [{"id": "store-selected-coin", "property": "data", "value": selected_coin.upper()}],

@@ -19,6 +19,7 @@ from app.exchanges.registry import excluded_venues
 from app.execution.engine import TradeEngine
 from app.execution.venue_provider import LiveVenueProvider, PaperVenueProvider
 from app.notifications.notifier import Notifier
+from app.notifications.telegram_commands import TelegramCommands
 from app.persistence.repository import Repository
 from app.providers.zerodelta import ZeroDeltaProvider
 from app.risk.killswitch import KillSwitch
@@ -139,7 +140,8 @@ def build_runtime(
     if settings.admin_api_token:
         secrets.append(settings.admin_api_token)
     secrets.extend(credential_secrets)  # API keys never appear in an alert
-    notifier = Notifier(repo, telegram_enabled=settings.telegram_enabled, bot_token=settings.telegram_bot_token,
+    telegram_token = settings.telegram_bot_token.get_secret_value().strip() if settings.telegram_bot_token else None
+    notifier = Notifier(repo, telegram_enabled=settings.telegram_enabled, bot_token=telegram_token,
                         chat_id=settings.telegram_chat_id, secrets=secrets,
                         min_severity=settings.telegram_min_severity)
 
@@ -168,7 +170,20 @@ def build_runtime(
                       engine=engine, notifier=notifier, clock=clock, health=health,
                       earnings=earnings, execution_venue=execution_venue,
                       excluded_venues=excluded_venues(settings.exclude_venues))
+    telegram_commands = None
+    if settings.telegram_commands_enabled:
+        try:
+            if not engine.supports_manual_paper:
+                raise ValueError("Telegram /open is available only in paper mode.")
+            telegram_commands = TelegramCommands(token=telegram_token or "",
+                allowed_user_id=(settings.telegram_allowed_user_id or "").strip(), scanner=scanner,
+                repo=repo, clock=clock, health=health)
+        except ValueError as exc:
+            log.warning("Telegram commands disabled: %s", exc)
+            health.mark("telegram_commands", False, str(exc), critical=False)
+        else:
+            health.mark("telegram_commands", False, "Waiting for first Telegram poll", critical=False)
     runner = Runner(settings=settings, params=params, repo=repo, engine=engine, scanner=scanner, notifier=notifier,
-                    health=health, clock=clock)
+                    health=health, clock=clock, telegram_commands=telegram_commands)
     return Runtime(settings, params, repo, clock, kill, notifier, health, engine, scanner, runner, zd, adapters,
                    private_clients)

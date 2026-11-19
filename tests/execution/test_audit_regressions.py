@@ -253,12 +253,12 @@ def test_service_monitoring_repeats_fast_trades_while_another_trade_is_still_blo
 
     w = World()
     hanging = HangingSource("L", 100, clock=w.clock)
-    w.src.update({"L": hanging, "L2": FakeSource("L2", clock=w.clock),
-                  "S2": FakeSource("S2", clock=w.clock, rate_per_hour="0.0001")})
+    w.src.update({"L": hanging, "L2": FakeSource("L2", clock=w.clock, asset="ETH"),
+                  "S2": FakeSource("S2", clock=w.clock, rate_per_hour="0.0001", asset="ETH")})
 
     async def scenario():
         first = await w.engine.open_trade(make_pair_analytics("L", "S"), {})
-        second = await w.engine.open_trade(make_pair_analytics("L2", "S2"), {})
+        second = await w.engine.open_trade(make_pair_analytics("L2", "S2", asset="ETH"), {})
         runner = Runner(settings=None, params=w.params, repo=w.repo, engine=w.engine, scanner=None,
                         notifier=w.notifier, health=Health(w.clock), clock=w.clock)
         hanging.block = asyncio.Event()

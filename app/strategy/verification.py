@@ -15,7 +15,7 @@ from enum import StrEnum
 from app.core.trading_config import ResolvedParams
 from app.domain.market import FundingInfo, InstrumentMeta, OrderBook, Side, utcnow
 from app.market_data.volatility import VolScore, entry_allowed
-from app.execution.twap import make_lot_entry_plan
+from app.execution.twap import TwapPlan, make_lot_entry_plan
 from app.strategy.economics import CashflowForecast, forecast_cashflows, supported_horizon_hours
 from app.strategy.executable import (
     VwapResult,
@@ -26,6 +26,7 @@ from app.strategy.executable import (
     entry_spread,
     spread_rule,
     vwap_for_notional,
+    vwap_for_quantity,
 )
 from app.strategy.pairs import PairAnalytics
 
@@ -156,6 +157,7 @@ def zero_delta_mismatch(
 def entry_economics(
     pair: PairAnalytics, long: LegData, short: LegData, params: ResolvedParams, *, now: datetime,
     entries: tuple[tuple[datetime, Decimal], ...] | None = None, exit_start: datetime | None = None,
+    instant_entry: bool = False,
 ) -> tuple[CashflowForecast, dict[str, str]]:
     """Shared admission/incremental-slice estimate. Never extend the original deadline after a wait."""
     horizon = supported_horizon_hours(pair.stats, params.expected_hold_hours, params.max_hold_hours)
@@ -164,7 +166,11 @@ def entry_economics(
     metrics = {"forecast_model": "settlement_twap_v1", "expected_hold_hours": str(params.expected_hold_hours),
                "conservative_net_funding_per_hour": str(conservative),
                "income_assumption": "estimated venue settlement cashflows on scheduled equal-base TWAP exposure; "
-                                    "historical positive-run horizon cap; future rates, intervals and exit books may change"}
+                                     "historical positive-run horizon cap; future rates, intervals and exit books may change"}
+    if instant_entry:
+        metrics.update(forecast_model="settlement_instant_paper_v1",
+                       income_assumption="estimated venue settlement cashflows after immediate paired paper entry; "
+                                         "future rates, intervals and exit books may change")
     if horizon is None:
         return CashflowForecast(False, "funding_persistence_unavailable"), metrics
     historical_run = pair.stats.median_positive_edge_streak_hours
@@ -189,7 +195,8 @@ def entry_economics(
     forecast = forecast_cashflows(now=now, entries=entries, exit_start=exit_start,
         exit_minutes=params.normal_exit_duration_minutes, child_cap=params.twap_max_child_notional_usd,
         long_book=long.book, short_book=short.book, long_funding=long.funding, short_funding=short.funding,
-        long_fee=long.taker_fee, short_fee=short.taker_fee, conservative_edge_per_hour=conservative)
+        long_fee=long.taker_fee, short_fee=short.taker_fee, conservative_edge_per_hour=conservative,
+        instant_entry=instant_entry)
     metrics.update(forecast_status="available" if forecast.available else "unavailable", forecast_reason=forecast.reason)
     if not forecast.available:
         return forecast, metrics
@@ -237,6 +244,7 @@ def evaluate_entry(
     now: datetime | None = None,
     zero_delta_age_seconds: float | None = None,
     earnings_block: str | None = None,
+    instant_plan: TwapPlan | None = None,
 ) -> Decision:
     """Run every gate for opening `pair` and return one auditable Decision."""
     now = now or utcnow()
@@ -279,33 +287,45 @@ def evaluate_entry(
     add("legs_track_same_underlying", gap is not None and gap <= params.max_leg_price_gap_pct,
         "n/a" if gap is None else f"{gap:.3f}%", f"<= {params.max_leg_price_gap_pct}%")
 
-    # 3. Executable VWAP for one child slice: long buys asks, short sells bids
-    lv: VwapResult = vwap_for_notional(long.book, Side.BUY, child)
-    sv: VwapResult = vwap_for_notional(short.book, Side.SELL, child)
-    add("long_book_depth_sufficient", lv.sufficient_depth, f"{lv.filled_notional}", f">= {child}")
-    add("short_book_depth_sufficient", sv.sufficient_depth, f"{sv.filled_notional}", f">= {child}")
-    for label, leg, res, side in (("long", long, lv, Side.BUY), ("short", short, sv, Side.SELL)):
-        depth = depth_notional(leg.book, side, 20)
-        need = child * params.min_required_book_depth_multiplier
-        add(f"{label}_depth_multiplier", depth >= need, f"{depth:.2f}", f">= {need}")
-        if res.slippage_bps is not None:
-            add(f"{label}_slippage", res.slippage_bps <= params.max_allowed_slippage_bps,
-                f"{res.slippage_bps:.3f}bps", f"<= {params.max_allowed_slippage_bps}bps")
+    if instant_plan is None:
+        # 3. Executable VWAP for one child slice: long buys asks, short sells bids
+        lv: VwapResult = vwap_for_notional(long.book, Side.BUY, child)
+        sv: VwapResult = vwap_for_notional(short.book, Side.SELL, child)
+        add("long_book_depth_sufficient", lv.sufficient_depth, f"{lv.filled_notional}", f">= {child}")
+        add("short_book_depth_sufficient", sv.sufficient_depth, f"{sv.filled_notional}", f">= {child}")
+        for label, leg, res, side in (("long", long, lv, Side.BUY), ("short", short, sv, Side.SELL)):
+            depth = depth_notional(leg.book, side, 20)
+            need = child * params.min_required_book_depth_multiplier
+            add(f"{label}_depth_multiplier", depth >= need, f"{depth:.2f}", f">= {need}")
+            if res.slippage_bps is not None:
+                add(f"{label}_slippage", res.slippage_bps <= params.max_allowed_slippage_bps,
+                    f"{res.slippage_bps:.3f}bps", f"<= {params.max_allowed_slippage_bps}bps")
+        lp, sp = lv.vwap, sv.vwap
+        if lp is None or sp is None:
+            return Decision(Outcome.REJECT, checks, metrics)
+        long_slippage, short_slippage = lv.slippage_bps, sv.slippage_bps
 
-    if lv.vwap is None or sv.vwap is None:
-        return Decision(Outcome.REJECT, checks, metrics)
-
-    # 3b. Delta neutrality (LOCKED): both legs must be able to hold the SAME quantity within the child cap
-    lot = common_lot(long.meta.qty_step, short.meta.qty_step)
-    q = equal_quantity(child, lv.vwap, sv.vwap, lot)
-    fits = (q > 0 and q >= long.meta.min_qty and q >= short.meta.min_qty
-            and (long.meta.min_notional is None or q * lv.vwap >= long.meta.min_notional)
-            and (short.meta.min_notional is None or q * sv.vwap >= short.meta.min_notional))
-    add("legs_can_be_sized_equally", fits, f"{q} per slice (lot {lot})",
-        f"> 0, >= both venues' minimums, <= ${child} on each leg")
+        # 3b. Both legs must be able to hold the SAME quantity within the child cap.
+        lot = common_lot(long.meta.qty_step, short.meta.qty_step)
+        q = equal_quantity(child, lp, sp, lot)
+        fits = (q > 0 and q >= long.meta.min_qty and q >= short.meta.min_qty
+                and (long.meta.min_notional is None or q * lp >= long.meta.min_notional)
+                and (short.meta.min_notional is None or q * sp >= short.meta.min_notional))
+        add("legs_can_be_sized_equally", fits, f"{q} per slice (lot {lot})",
+            f"> 0, >= both venues' minimums, <= ${child} on each leg")
+    else:
+        # The immediate paper planner already checked venue minimums, shared depth, slippage and child caps.
+        qty = sum(instant_plan.slice_qty, D(0))
+        lp = vwap_for_quantity(long.book, Side.BUY, qty)
+        sp = vwap_for_quantity(short.book, Side.SELL, qty)
+        add("instant_entry_depth", lp is not None and sp is not None, qty, "full paired quantity available")
+        if lp is None or sp is None:
+            return Decision(Outcome.REJECT, checks, metrics)
+        long_slippage = (lp / long.book.best_ask - 1) * 10_000
+        short_slippage = (1 - sp / short.book.best_bid) * 10_000
 
     # 4. Spread rule (LOCKED): positive current edge, with up to 8 h of the 7-day median covering the spread
-    spread, neg_cost = entry_spread(lv.vwap, sv.vwap)
+    spread, neg_cost = entry_spread(lp, sp)
     horizon_h = D(params.funding_screening_horizon_minutes) / 60
     long_h, short_h = long.funding.rate_per_hour, short.funding.rate_per_hour
     net_h = short_h - long_h
@@ -323,14 +343,17 @@ def evaluate_entry(
             f"long={long.fee_verified} short={short.fee_verified}", "both True")
 
     # 5. Only scheduled settlement cashflows can pay costs. No full-size 72-hour annuity is assumed.
-    forecast, economics = entry_economics(pair, long, short, params, now=now)
+    entries = tuple((now, q) for q in instant_plan.slice_qty) if instant_plan is not None else None
+    forecast, economics = entry_economics(pair, long, short, params, now=now, entries=entries,
+                                        instant_entry=instant_plan is not None)
     metrics.update(economics)
     add("profit_forecast_available", forecast.available, forecast.reason or "available",
         "funding clocks, persistence evidence and executable entry/exit books available", "wait")
     add("expected_net_edge", forecast.available and forecast.notional > 0 and forecast.net > 0
         and forecast.net_bps >= params.min_expected_net_edge_bps,
         f"{forecast.net_bps:.2f}bps" if forecast.available else "unavailable",
-        f">= {params.min_expected_net_edge_bps}bps and positive estimated net income")
+        f">= {params.min_expected_net_edge_bps}bps and positive estimated net income",
+        "reject" if forecast.available else "wait")
 
     # 6. Volatility filter (LOCKED, 60): a failure means WAIT, not reject
     if vol is None or not vol.available:
@@ -341,13 +364,13 @@ def evaluate_entry(
             f"<= {params.low_vol_max_percentile}", "wait")
 
     metrics.update({
-        "p_long_buy": str(lv.vwap), "p_short_sell": str(sv.vwap),
+        "p_long_buy": str(lp), "p_short_sell": str(sp),
         "entry_spread_pct": _fmt(spread * 100), "negative_spread_cost_pct": _fmt(neg_cost * 100),
         "expected_net_funding_8h_median": _fmt(expected_median_funding),
         "median_net_funding_per_hour_7d": _fmt(median_net_h), "net_funding_per_hour": _fmt(net_h),
         "long_taker_fee": str(long.taker_fee), "short_taker_fee": str(short.taker_fee),
         "fees_verified": str(long.fee_verified and short.fee_verified),
-        "long_slippage_bps": _fmt(lv.slippage_bps, 4), "short_slippage_bps": _fmt(sv.slippage_bps, 4),
+        "long_slippage_bps": _fmt(long_slippage, 4), "short_slippage_bps": _fmt(short_slippage, 4),
     })
     if vol and vol.available:
         metrics["low_vol_score"] = f"{vol.low_vol_score:.2f}"

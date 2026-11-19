@@ -3,9 +3,10 @@
 from datetime import timedelta
 from decimal import Decimal
 
-from app.persistence.models import Selection, ZeroDeltaSummaryBatch
+from app.persistence.models import Selection, StrategyDecision, ZeroDeltaSummaryBatch
 from app.providers.zerodelta.exceptions import ZeroDeltaError
 from app.providers.zerodelta.provider import ZeroDeltaProvider
+from tests.execution.fakes import FakeSource
 from tests.execution.test_scanner import Rig, run
 from tests.providers.test_zerodelta_postgres import END, Database, settings, summary, history
 
@@ -76,6 +77,19 @@ def test_hourly_watch_uses_actual_source_time_not_the_hour_bucket_start():
     assert run(r.scanner.recheck_watch()) == 1  # still current until the next hourly refresh
 
 
+def test_valid_history_without_a_positive_provider_snapshot_is_not_a_provider_outage():
+    r, db = rig()
+    db.data[("BTC", "bybit_usdt")][-1]["fundingrate"] = 0
+    run(r.scanner.scan_all(["ALL"]))
+
+    assert r.scanner.discovery["screening"][0]["history_status"] == "validated"
+    assert r.scanner.sweep["aborted"] is None and r.scanner.sweep["verified"] == 0
+    assert not r.repo.all_trades()
+    route, = r.scanner.entry_candidates_view()["rows"]
+    assert route["now_apr"] == 0 and "no positive edge" in route["excluded_reason"]
+    assert route["check"] is None and not route["watching"]
+
+
 def test_due_pick_is_fetched_even_if_coin_disappeared_from_summary():
     r, db = rig()
     run(r.scanner.scan_all(["ALL"]))
@@ -93,6 +107,28 @@ def test_due_pick_is_fetched_even_if_coin_disappeared_from_summary():
     assert {row["kind"] for row in r.repo.selection_track_record()} <= {"overall", "tradable"}
 
 
+def test_history_loaded_only_for_assessment_cannot_widen_the_entry_shortlist():
+    r, db = rig()
+    run(r.scanner.scan_all(["ALL"]))  # freeze BTC Binance/Bybit for week-later scoring
+    r.clock.advance(days=8)
+    boundary = r.clock.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    r.scanner.zd_settings = r.scanner.zd_settings.model_copy(update={"research_pair_limit": 2})
+    db.rows += [summary(exchange="okx", apr=657), summary("ETH"), summary("ETH", "bybit_usdt", apr=500)]
+    db.data.update({
+        ("BTC", "binance_usdt"): history(end=boundary),
+        ("BTC", "bybit_usdt"): history("bybit_usdt", rate=.0024, end=boundary),
+        ("BTC", "okx"): history("okx", rate=.006, end=boundary),
+        ("ETH", "binance_usdt"): history(end=boundary, coin="ETH"),
+        ("ETH", "bybit_usdt"): history("bybit_usdt", rate=.004, end=boundary, coin="ETH"),
+    })
+    db.requests.clear()
+    run(r.scanner.scan_all(["ALL"]))
+
+    assert {q[1] for q in db.requests if q[0] == "BTC"} == {"binance_usdt", "okx", "bybit_usdt"}
+    assert r.scanner.last_report["BTC"].pairs_found == 1  # only Binance/OKX is in the new shortlist
+    assert r.repo.selection_track_record()  # the old Binance/Bybit pick still receives its score
+
+
 def test_permanently_incompatible_pick_is_replaced_within_the_same_batch():
     from app.strategy.verification import Check, Decision, Outcome
     r, db = rig()
@@ -101,7 +137,9 @@ def test_permanently_incompatible_pick_is_replaced_within_the_same_batch():
     db.data[("ETH", "binance_usdt")] = history(coin="ETH")
     db.data[("ETH", "bybit_usdt")] = history("bybit_usdt", rate=.006, coin="ETH")
     verify = r.scanner.verify_pair
+    checked = []
     async def incompatible(pair, zd_age_seconds=0):
+        checked.append(pair.asset)
         if pair.asset == "ETH":
             return Decision(Outcome.REJECT, [Check("legs_track_same_underlying", False, "10%", "<= 5%")])
         return await verify(pair, zd_age_seconds)
@@ -109,6 +147,42 @@ def test_permanently_incompatible_pick_is_replaced_within_the_same_batch():
     run(r.scanner.scan_all(["ALL"]))
     assert r.scanner.last_selection["tradable"][0]["asset"] == "BTC"
     assert [t.asset for t in r.repo.all_trades()] == ["BTC"]
+    assert checked == ["ETH", "BTC"]
+    assert r.scanner.last_selection["tradable"][0]["forward"]["status"] == "paper"
+
+
+def test_postgres_checks_alternate_pairs_beyond_the_single_highlight():
+    r, db = rig()
+    r.scanner.params = r.scanner.params.model_copy(update={"selection_count": 1})
+    db.rows.append(summary(exchange="okx", apr=657))
+    # Other coins would use every slot after the best BTC route without the alternate-route reservation.
+    for coin in ("AAVE", "SOL", "XRP", "LINK"):
+        db.rows.extend([summary(coin), summary(coin, "bybit_usdt", apr=500)])
+    db.data[("BTC", "okx")] = history("okx", rate=.006)
+    okx = FakeSource("okx_swap", 99, clock=r.clock, rate_per_hour="0.00075")
+    okx.candle_closes = r.src["L"].candle_closes
+
+    async def settled(*args):
+        return [(END - timedelta(hours=4), Decimal("0.006"))]
+
+    okx.get_funding_history = settled
+    sources = {"Binance USDT": r.src["L"], "Bybit USDT": r.src["S"], "OKX": okx}
+    r.scanner._source_for = r.engine.provider._source_for = sources.get
+    run(r.scanner.scan_all(["ALL"]))
+
+    screened = r.scanner.discovery["screening"]
+    assert len(screened) == 4 and sum(p["asset"] == "BTC" for p in screened) == 2
+    pick, = r.scanner.last_selection["tradable"]
+    assert (pick["long"], pick["short"]) == ("Binance USDT", "OKX")
+    assert r.scanner.sweep["verified"] == 3 and r.scanner.sweep["opened"] == 1
+    trade, = r.repo.all_trades()
+    assert (trade.long_venue, trade.short_venue) == ("Binance USDT", "Bybit USDT")
+    assert not r.scanner.watch
+    with r.repo.session() as s:
+        decisions = s.query(StrategyDecision).order_by(StrategyDecision.id).all()
+    assert [(d.long_venue, d.short_venue, d.outcome) for d in decisions] == [
+        ("Binance USDT", "OKX", "REJECT"), ("Bybit USDT", "OKX", "REJECT"),
+        ("Binance USDT", "Bybit USDT", "ENTER"), ("Binance USDT", "Bybit USDT", "ENTERED")]
 
 
 def test_runner_sleeps_to_next_hourly_boundary_after_a_six_minute_scan():

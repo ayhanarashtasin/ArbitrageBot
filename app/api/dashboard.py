@@ -12,41 +12,11 @@ from typing import Any
 from app.bootstrap import Runtime
 from app.domain.trade import TERMINAL, TradeState
 from app.execution.engine import LAST_KNOWN_PRICE_MAX_AGE
+from app.notifications.entry_messages import ENTRY_CHECK_MESSAGES as PLAIN
 from app.persistence.evidence import sample_counts
 from app.persistence.models import as_utc
 
 STARTED_AT = datetime.now(UTC)
-
-# What each rejection reason means in plain words. Unknown reasons fall back to their own name.
-PLAIN = {
-    "expected_net_edge": "Funding gap too small after fees and slippage",
-    "low_vol_score": "Market too volatile right now (waiting for calm)",
-    "volatility_score_available": "Not enough price history to judge volatility",
-    "negative_spread_within_8h_median_funding": "Price difference exceeds 8 hours of 7-day median funding",
-    "net_funding_positive_now": "Current funding difference is not positive",
-    "median_funding_positive": "7-day median funding difference is not positive",
-    # Keep labels for decisions recorded before the 8-hour median rule.
-    "negative_spread_within_2h_funding": "Price difference exceeds the old 2-hour funding limit",
-    "net_funding_positive_over_2h": "Funding difference is not positive",
-    "long_book_fresh": "Long venue order book too old", "short_book_fresh": "Short venue order book too old",
-    "long_book_depth_sufficient": "Long venue book too thin", "short_book_depth_sufficient": "Short venue book too thin",
-    "long_depth_multiplier": "Long venue liquidity too low", "short_depth_multiplier": "Short venue liquidity too low",
-    "long_slippage": "Long venue slippage too high", "short_slippage": "Short venue slippage too high",
-    "long_funding_rate_matches": "Zero Delta and long venue disagree on funding",
-    "short_funding_rate_matches": "Zero Delta and short venue disagree on funding",
-    "long_funding_interval_matches": "Zero Delta and long venue disagree on funding interval",
-    "short_funding_interval_matches": "Zero Delta and short venue disagree on funding interval",
-    "zero_delta_data_fresh": "Zero Delta data too old",
-    "earnings_blackout": "Stock inside earnings blackout or earnings date unavailable",
-    "legs_can_be_sized_equally": "No common coin quantity fits both venues within the child cap",
-    "profit_forecast_available": "Settlement-aware profit forecast unavailable",
-    "profit_forecast_unavailable": "Settlement-aware profit forecast unavailable",
-    "daily_realized_loss_limit": "Daily realized loss limit reached",
-    "consecutive_loss_limit": "Consecutive loss limit reached; operator acknowledgement required",
-    "loss_reentry_cooldown": "Waiting after a loss on this asset",
-    "entry_loss_evidence_unavailable": "Cannot verify entry loss limits",
-}
-
 
 def _f(x: Any) -> float | None:
     return None if x is None else float(x)
@@ -57,35 +27,38 @@ def _iso(dt) -> str | None:
     return None if dt is None else dt.isoformat()
 
 
-def overview(rt: Runtime) -> dict[str, Any]:
+def overview(rt: Runtime, *, all_scans: bool = False) -> dict[str, Any]:
     now = rt.clock.now()
     decisions = rt.repo.recent_decisions(200)
     blockers: Counter = Counter()
     outcomes: Counter = Counter()
-    latest_by_asset: dict[str, datetime] = {}
     for d in decisions:
         outcomes[d.outcome] += 1
+        missing = {c["name"] for c in d.checks if not c.get("passed", True)}
         for c in d.checks:
-            if not c.get("passed", True) and c.get("blocking") != "info":
+            prerequisite = c["name"].replace("_rate_matches", "_reference_available")
+            if (not c.get("passed", True) and c.get("blocking") != "info"
+                    and (prerequisite == c["name"] or prerequisite not in missing)):
                 blockers[c["name"]] += 1
-        latest_by_asset.setdefault(d.asset, as_utc(d.recorded_at))
 
     scans = {}
-    for asset, r in rt.scanner.last_report.items():
+    for asset, r in rt.scanner.last_report.copy().items():
         # with hundreds of coins only those that matter get a card: something tradable, checked, opened or failing
-        if not (r.executable_pairs or r.verified or r.opened or not r.zero_delta_ok):
+        if not (r.pairs_found or r.verified or r.opened or r.shadow_opened or not r.zero_delta_ok):
             continue
         scans[asset] = {
             "scanned_at": r.scanned_at, "zero_delta_ok": r.zero_delta_ok, "markets": r.total_markets,
             "eligible_markets": r.zero_delta_eligible_markets, "pairs": r.pairs_found,
             "executable_pairs": r.executable_pairs, "verified": r.verified, "outcomes": r.outcomes,
-            "opened": r.opened, "note": r.note,
+            "opened": list(r.opened), "shadow_opened": list(r.shadow_opened), "note": r.note,
             "market_validation": r.market_validation,
         }
     trades = rt.repo.all_trades()
     open_trades = [t for t in trades if TradeState(t.state) not in TERMINAL]
     closed = [t for t in trades if TradeState(t.state) is TradeState.CLOSED]
     pnl_total = sum((Decimal(t.pnl["total_realized_pnl"]) for t in closed if t.pnl), Decimal(0))
+    scans = sorted(scans.items(), key=lambda kv: (-kv[1]["verified"], -kv[1]["executable_pairs"], kv[0]))
+    health = rt.health.snapshot()
     return {
         "now": now.isoformat(),
         "uptime_seconds": (now - STARTED_AT).total_seconds() if now >= STARTED_AT else 0,
@@ -93,7 +66,7 @@ def overview(rt: Runtime) -> dict[str, Any]:
         "live_trading_enabled": rt.params.run_mode == "live",  # the bot refuses to start in live mode unless gated
         "kill_switch": {"pause_new_entries": rt.kill.pause_new_entries, "emergency_flatten": rt.kill.emergency_flatten},
         "blocked_reason": rt.engine.blocked(),
-        "health": rt.health.snapshot(),
+        "health": health, "health_ok": bool(health) and all(c["ok"] for c in health.values() if c["critical"]),
         "database_ok": rt.repo.db_ok, "database_backlog": rt.repo.backlog_size,
         "version": getattr(rt.runner, "version", None),
         "runtime_metrics": {"loops": dict(getattr(rt.runner, "loop_metrics", {})),
@@ -107,24 +80,36 @@ def overview(rt: Runtime) -> dict[str, Any]:
         "data_source": "postgres" if rt.scanner.database_source else "dash",
         "discovery_refresh_minute": rt.scanner.zd_settings.refresh_minute,
         "excluded_venues": sorted(rt.scanner.excluded_venues),
+        "allowed_venues": list(rt.scanner.zd_settings.allowed_venues),
+        "provider_block": rt.scanner._zd_alerted,
+        "selection_at": rt.scanner.last_selection.get("at"),
+        "market_at": rt.scanner.last_market_at,
+        "ranking_metric": rt.params.selection_metric,
         "discovery": dict(rt.scanner.discovery),
         "assets": rt.settings.scan_assets,
-        "scans": dict(sorted(scans.items(), key=lambda kv: (-kv[1]["verified"], -kv[1]["executable_pairs"]))[:24]),
-        "sweep": {**rt.scanner.sweep, "progress": rt.scanner.progress},
+        "scans": dict(scans if all_scans else scans[:24]), "scan_rows_total": len(scans),
+        "sweep": {**rt.scanner.sweep, "progress": rt.scanner.progress, "watching": len(rt.scanner.watch)},
         "top_blockers": [{"check": k, "plain": PLAIN.get(k, k), "count": v} for k, v in blockers.most_common(8)],
         "decision_outcomes": dict(outcomes),
         "open_trades": len(open_trades), "closed_trades": len(closed),
+        "open_trade_by_asset": {t.asset: t.id for t in open_trades},
         "closed_pnl_usd": str(pnl_total),
         "limits": {"max_concurrent_trades": rt.params.max_concurrent_trades,
-                   "target_notional_per_leg_usd": str(rt.params.target_notional_per_leg_usd),
-                   "leverage": str(rt.params.target_leverage)},
+                    "target_notional_per_leg_usd": str(rt.params.target_notional_per_leg_usd),
+                    "leverage": str(rt.params.target_leverage),
+                    "watch_interval_seconds": rt.params.watch_interval_seconds,
+                    "shadow_paper_enabled": rt.params.run_mode == "paper" and rt.params.shadow_paper_enabled,
+                    "shadow_capacity": rt.params.selection_count},
         "locked": {"max_leverage": str(rt.params.max_allowed_leverage),
                     "twap_minutes": rt.params.twap_entry_duration_minutes,
                     "child_usd": str(rt.params.twap_max_child_notional_usd),
                     "low_vol_percentile": str(rt.params.low_vol_max_percentile),
                     "spread_horizon_hours": rt.params.funding_screening_horizon_minutes // 60,
                     "controlled_exit_ratio": str(rt.params.controlled_exit_equity_ratio),
-                   "emergency_exit_ratio": str(rt.params.emergency_exit_equity_ratio)},
+                    "emergency_exit_ratio": str(rt.params.emergency_exit_equity_ratio),
+                    "controlled_exit_minutes": rt.params.controlled_exit_duration_minutes,
+                    "emergency_exit_seconds": rt.params.emergency_exit_target_seconds,
+                    "earnings_blackout_days": rt.params.earnings_blackout_days},
         "paper_defaults_in_use": sorted(k for k, v in rt.params.provenance.items() if v == "paper_default"),
         "explicit_parameters": sorted(k for k, v in rt.params.provenance.items() if v == "explicit"),
         "entry_guards": {"max_daily_realized_loss_usd": _f(rt.params.max_daily_realized_loss_usd),
@@ -142,10 +127,11 @@ def decisions(rt: Runtime, limit: int = 60) -> list[dict[str, Any]]:
     for d in rt.repo.recent_decisions(limit):
         failed = [c["name"] for c in d.checks if not c.get("passed", True) and c.get("blocking") != "info"]
         out.append({
-            "at": _iso(d.recorded_at), "asset": d.asset, "long": d.long_venue, "short": d.short_venue,
+            "id": d.id, "at": _iso(d.recorded_at), "asset": d.asset, "long": d.long_venue, "short": d.short_venue,
             "outcome": d.outcome, "failed": failed, "failed_plain": [PLAIN.get(n, n) for n in failed],
             "expected_net_edge_bps": d.metrics.get("expected_net_edge_bps"),
             "low_vol_score": d.metrics.get("low_vol_score"),
+            "low_vol_limit": next((c["limit"] for c in d.checks if c["name"] == "low_vol_score"), None),
             "entry_spread_pct": d.metrics.get("entry_spread_pct"),
             "net_funding_per_hour": d.metrics.get("net_funding_per_hour"),
             "breakeven_hours": d.metrics.get("breakeven_hours"),
@@ -167,7 +153,11 @@ def decisions(rt: Runtime, limit: int = 60) -> list[dict[str, Any]]:
 def opportunities(rt: Runtime) -> dict[str, Any]:
     """The best pairs across every coin scanned, by 7-day average funding (display order, not a score)."""
     return {"pairs": rt.scanner.last_top_pairs, "source": "postgres" if rt.scanner.database_source else "dash",
-            "scope": rt.scanner.discovery.get("scope", "all scanned assets")}
+             "scope": "history-validated database shortlist" if rt.scanner.database_source else "scanned assets",
+             "metric": "mean", "at": rt.scanner.last_market_at, "partial": rt.scanner.last_market_partial,
+             "provider_block": rt.scanner._zd_alerted,
+             "manual_entry_enabled": (rt.params.run_mode == "paper" and rt.engine.supports_manual_paper
+                                      and bool(rt.settings.admin_api_token))}
 
 
 def selection(rt: Runtime) -> dict[str, Any]:
@@ -191,7 +181,7 @@ def selection(rt: Runtime) -> dict[str, Any]:
             out[kind].append(row)
             if "evidence_samples" not in row and source_row.get("funding_evidence") is not None:
                 row["evidence_samples"] = sample_counts(source_row)
-            matches = [t for t in trials if (t.asset, t.long_venue, t.short_venue) ==
+            matches = [t for t in trials if not (t.context or {}).get("manual") and (t.asset, t.long_venue, t.short_venue) ==
                        (row["asset"], row["long"], row["short"])]
             if matches:
                 t = matches[-1]
@@ -232,21 +222,26 @@ def _timing(rt: Runtime, t, transitions: list[tuple[str, datetime]] | None = Non
             at.setdefault("exit_start", when)
         elif to == "CLOSED":
             at["closed"] = when
-    now = rt.clock.now()
-    start = at.get("entering") or as_utc(t.opened_at)
-    hedged, exit_start, closed = at.get("hedged"), at.get("exit_start"), at.get("closed")
+    is_open = TradeState(t.state) not in TERMINAL
+    closed = as_utc(t.closed_at) or at.get("closed")
+    start = at.get("entering") or (as_utc(t.opened_at) if is_open or t.state == "CLOSED" else None)
+    hedged, exit_start = at.get("hedged"), at.get("exit_start")
+    until = rt.clock.now() if is_open else closed
+    entry_end = hedged or exit_start or closed
 
     def secs(a, b):
         return None if a is None or b is None else max(0.0, (b - a).total_seconds())
 
     return {
-        "entry_started_at": _iso(start), "hedged_at": _iso(hedged), "exit_started_at": _iso(exit_start),
+        "entry_started_at": _iso(start), "entry_ended_at": _iso(entry_end),
+        "hedged_at": _iso(hedged), "exit_started_at": _iso(exit_start),
         "closed_at": _iso(closed),
-        "entry_seconds": secs(start, hedged or exit_start or closed or now),
+        "entry_seconds": secs(start, entry_end or until),
         "entry_done": hedged is not None,
-        "hold_seconds": secs(hedged, exit_start or closed or now),
-        "exit_seconds": secs(exit_start, closed or now),
-        "total_seconds": secs(start, closed or now),
+        "entry_in_progress": is_open and start is not None and entry_end is None,
+        "hold_seconds": secs(hedged, exit_start or until),
+        "exit_seconds": secs(exit_start, until),
+        "total_seconds": secs(start, until),
     }
 
 
@@ -278,8 +273,9 @@ def _pnl_numbers(rt: Runtime, t) -> dict[str, Any]:
             out["note"] = "valued with last-known prices: " + ", ".join(
                 f"{leg} {secs:.0f} s old" for leg, secs in how["stale_legs_seconds"].items())
         return out
-    return {"live": True, "net": None, "funding": None, "price": None, "fees": None, "slippage": None,
-            "status": "unavailable", "note": "trade not loaded in the engine"}
+    terminal = TradeState(t.state) in TERMINAL
+    return {"live": not terminal, "net": None, "funding": None, "price": None, "fees": None, "slippage": None,
+            "status": "unavailable", "note": "no recorded P&L" if terminal else "trade not loaded in the engine"}
 
 
 MIN_HOURS_TO_ANNUALIZE = 1.0  # a few minutes' result scaled to a year is noise, not a rate
@@ -293,22 +289,27 @@ def trades(rt: Runtime) -> list[dict[str, Any]]:
     for t in reversed(rt.repo.all_trades()):
         timing = _timing(rt, t, transitions.get(t.id, []))
         num = _pnl_numbers(rt, t)
-        target = float(t.target_notional_per_leg)
         # Returns are measured on what was actually bought, not on the planned size: the median trade filled 40 % of
         # its target, so dividing by the target understated every return about 2.5x (audit 2026-11-13, M9).
         position = float(filled[t.id]) if filled.get(t.id) else None
-        basis = position or target
-        ret = None if num["net"] is None or basis <= 0 else num["net"] / basis * 100
+        ret = None if num["net"] is None or position is None else num["net"] / position * 100
         hours = (timing["total_seconds"] or 0) / 3600
+        active = rt.engine.active.get(t.id)
+        obs = active.last_obs if active else None
+        exposure = (_f(obs.delta.long_usd + obs.delta.short_usd) if obs and obs.delta and obs.observed_at
+                    and rt.clock.now() - obs.observed_at <= LAST_KNOWN_PRICE_MAX_AGE and num["net"] is not None
+                    else None)
         row = {
             "id": t.id, "asset": t.asset, "state": t.state, "long": t.long_venue, "short": t.short_venue,
+            "run_mode": t.run_mode, "is_open": TradeState(t.state) not in TERMINAL,
             "shadow": bool((t.context or {}).get("shadow")),
+            "manual": bool((t.context or {}).get("manual")),
             "opened_at": _iso(t.opened_at), "closed_at": _iso(t.closed_at),
             "target_per_leg_usd": str(t.target_notional_per_leg), "leverage": str(t.leverage),
-            "filled_notional_usd": position,
+            "filled_notional_usd": position, "gross_exposure_usd": exposure,
             "exit_reason": t.exit_reason, "max_delta_imbalance_usd": str(t.max_delta_imbalance_usd),
             "pnl": t.pnl, "timing": timing, "money": num, "return_pct": ret, "return_basis": "filled_notional"
-            if position else "target_notional",
+            if position else None,
             "annualized_return_pct": None if ret is None or hours < MIN_HOURS_TO_ANNUALIZE else ret / (hours / 8760),
         }
         row.update({k: v for k, v in live.get(t.id, {}).items() if k not in row})
@@ -318,53 +319,53 @@ def trades(rt: Runtime) -> list[dict[str, Any]]:
 
 def performance(rt: Runtime) -> dict[str, Any]:
     rows = list(reversed(trades(rt)))  # oldest first
-    finished = ("CLOSED", "REJECTED", "DATA_INSUFFICIENT", "EXCHANGE_MISMATCH")
 
     def total(key, group):
         return sum((Decimal(str(r["money"][key])) for r in group if r["money"].get(key) is not None), Decimal(0))
 
     def metrics(group):
-        closed = [r for r in group if r["state"] == "CLOSED" and r["money"]["net"] is not None]
-        open_ = [r for r in group if r["state"] not in finished]
+        closed_records = [r for r in group if r["state"] == "CLOSED"]
+        closed = [r for r in closed_records if r["money"]["net"] is not None]
+        open_ = [r for r in group if r["is_open"]]
         priced = [r for r in open_ if r["money"]["net"] is not None]
         no_fills = [r for r in closed if r["exit_reason"] == "no_fills" and r["money"]["net"] == 0]
         wins = sum(r["money"]["net"] > 0 for r in closed)
         losses = sum(r["money"]["net"] < 0 for r in closed)
         executed = len(closed) - len(no_fills)
         net_closed, unrealized = total("net", closed), total("net", priced)
-        complete = len(priced) == len(open_)
+        complete = len(priced) == len(open_) and len(closed) == len(closed_records)
 
-        def avg(key):
-            vals = [r["timing"][key] for r in group if r["timing"][key] is not None]
+        def avg(key, finished):
+            vals = [r["timing"][key] for r in group if finished(r["timing"]) and r["timing"][key] is not None]
             return sum(vals) / len(vals) if vals else None
 
-        ids = {r["id"] for r in group}
-        exposure = sum((active.last_obs.delta.long_usd + active.last_obs.delta.short_usd
-                        for tid, active in rt.engine.active.items() if tid in ids
-                        and active.last_obs and active.last_obs.delta), Decimal(0))
-        notional = sum((Decimal(str(r["filled_notional_usd"] or r["target_per_leg_usd"]))
-                        for r in closed if r not in no_fills), Decimal(0))  # filled, not planned, size (audit M9)
+        exposure_complete = all(r["gross_exposure_usd"] is not None for r in open_)
+        exposure = sum(r["gross_exposure_usd"] for r in open_ if r["gross_exposure_usd"] is not None)
+        measured = [r for r in closed if r["filled_notional_usd"] is not None]
+        notional = sum((Decimal(str(r["filled_notional_usd"])) for r in measured), Decimal(0))
         best = max(closed, key=lambda r: r["money"]["net"], default=None)
         worst = min(closed, key=lambda r: r["money"]["net"], default=None)
         summary = {
-            "closed_trades": len(closed), "open_trades": len(open_), "wins": wins, "losses": losses,
+            "closed_trades": len(closed_records), "open_trades": len(open_), "wins": wins, "losses": losses,
             "executed_closed_trades": executed, "no_fill_records": len(no_fills),
             "breakeven_trades": executed - wins - losses, "win_rate": wins / executed if executed else None,
             "net_pnl_closed": float(net_closed), "unrealized_pnl_open": float(unrealized) if priced else None,
             "net_pnl_total": float(net_closed + unrealized) if complete else None,
             "known_net_pnl": float(net_closed + unrealized), "valuation_complete": complete,
-            "unpriced_open_trades": len(open_) - len(priced),
+            "unpriced_open_trades": len(open_) - len(priced), "unpriced_closed_trades": len(closed_records) - len(closed),
             "funding_total": float(total("funding", closed + open_)),
             "fees_total": float(total("fees", closed + open_)),
             "price_pnl_total": float(total("price", closed + priced)),
-            "avg_entry_seconds": avg("entry_seconds"), "avg_hold_seconds": avg("hold_seconds"),
-            "avg_exit_seconds": avg("exit_seconds"), "exposure_open_usd": float(exposure),
-            "return_on_notional_pct": float(net_closed / notional * 100) if notional else None,
+            "avg_entry_seconds": avg("entry_seconds", lambda t: t["entry_done"]),
+            "avg_hold_seconds": avg("hold_seconds", lambda t: t["exit_started_at"] or t["closed_at"]),
+            "avg_exit_seconds": avg("exit_seconds", lambda t: t["closed_at"]),
+            "exposure_open_usd": exposure if exposure_complete else None,
+            "return_on_notional_pct": float(total("net", measured) / notional * 100) if notional else None,
             "best_trade": None if best is None else {"id": best["id"], "net": best["money"]["net"]},
             "worst_trade": None if worst is None else {"id": worst["id"], "net": worst["money"]["net"]},
         }
         curve, running = [], Decimal(0)
-        for r in sorted(closed, key=lambda r: r["closed_at"] or ""):
+        for r in sorted((r for r in closed if r["closed_at"]), key=lambda r: r["closed_at"]):
             running += Decimal(str(r["money"]["net"]))
             curve.append({"at": r["closed_at"], "pnl": float(running), "trade": r["id"]})
         if priced and complete:
@@ -373,17 +374,24 @@ def performance(rt: Runtime) -> dict[str, Any]:
         return summary, curve
 
     combined, cumulative = metrics(rows)
-    standard, standard_curve = metrics([r for r in rows if not r["shadow"]])
-    research, research_curve = metrics([r for r in rows if r["shadow"]])
+    mode_rows = [r for r in rows if r["run_mode"] == rt.params.run_mode]
+    mode_summary, _ = metrics(mode_rows)
+    standard, standard_curve = metrics([r for r in mode_rows if not r["shadow"] and not r["manual"]])
+    research, research_curve = metrics([r for r in mode_rows if r["shadow"]])
+    manual, _ = metrics([r for r in mode_rows if r["manual"]])
+    standard_all, _ = (metrics([r for r in rows if not r["shadow"] and not r["manual"]])
+                       if len(mode_rows) != len(rows) else (standard, []))
+    research_all, _ = metrics([r for r in rows if r["shadow"]]) if len(mode_rows) != len(rows) else (research, [])
+    manual_all, _ = metrics([r for r in rows if r["manual"]]) if len(mode_rows) != len(rows) else (manual, [])
     combined.update(shadow_trades=sum(r["shadow"] for r in rows),
-                    shadow_net_pnl=research["net_pnl_total"], standard_net_pnl=standard["net_pnl_total"])
+                     shadow_net_pnl=research_all["net_pnl_total"], standard_net_pnl=standard_all["net_pnl_total"])
     funding, running_f = [], 0.0
     for f in rt.repo.all_funding_payments():
         if f.actual_payment is not None:
             running_f += float(f.actual_payment)
             funding.append({"at": _iso(f.timestamp), "total": running_f})
     groups = {}
-    for name, summary in (("shadow_research", research), ("profit_gated", standard)):
+    for name, summary in (("shadow_research", research_all), ("profit_gated", standard_all), ("manual_paper", manual_all)):
         groups[name] = {**summary, "trades": summary["closed_trades"] + summary["open_trades"],
                         "net_pnl": summary["net_pnl_total"], "funding": summary["funding_total"],
                         "fees": summary["fees_total"], "price_pnl": summary["price_pnl_total"]}
@@ -391,11 +399,13 @@ def performance(rt: Runtime) -> dict[str, Any]:
         "groups": groups,
         # Retain the combined API for existing observers; never silently rewrite the historical scope.
         "summary": combined, "summary_scope": "all_groups",
-        "strategy_summary": standard, "research_summary": research,
+        "mode": rt.params.run_mode, "mode_summary": mode_summary, "included_modes": sorted({r["run_mode"] for r in rows}),
+        "strategy_summary": standard, "research_summary": research, "manual_summary": manual,
         "strategy_cumulative": standard_curve, "research_cumulative": research_curve,
         "cumulative": cumulative,
         "funding_cumulative": funding,
-        "per_trade": [{"id": r["id"], "asset": r["asset"], "live": r["money"]["live"], "state": r["state"],
+        "per_trade": [{"id": r["id"], "asset": r["asset"], "live": r["is_open"], "state": r["state"],
+                         "run_mode": r["run_mode"], "shadow": r["shadow"], "manual": r["manual"],
                        "funding": r["money"]["funding"], "price": r["money"]["price"], "fees": r["money"]["fees"],
                        "net": r["money"]["net"]} for r in rows if r["money"]["net"] is not None],
     }
@@ -466,20 +476,23 @@ def _entry_snapshot(t, observations=()) -> dict[str, Any]:
         rate, interval = leg.get("current_funding_per_hour"), leg.get("funding_interval_hours")
         funding.append({
             "leg": role, "venue": leg.get("venue_name") or getattr(t, role + "_venue"),
-            "interval_hours": _f(interval),
+            "interval_hours": _f(interval), "as_of": leg.get("funding_as_of"),
             "rate_pct": None if rate is None or interval is None else float(Decimal(str(rate)) * Decimal(str(interval))),
         })
-    mean = (pair.get("stats") or {}).get("mean")
+    stats = pair.get("stats") or {}
+    mean, median = stats.get("mean"), stats.get("median")
     return {
-        "funding": funding, "funding_as_of": pair.get("window_end"),
+        "funding": funding, "history_ends_at": pair.get("window_end"),
+        "funding_as_of": min((leg["as_of"] for leg in funding), default=None) if all(leg["as_of"] for leg in funding) else None,
         "mean_funding_apr_pct": None if mean is None else float(Decimal(str(mean)) * 8760),
+        "median_funding_apr_pct": None if median is None else float(Decimal(str(median)) * 8760),
         "average_funding_14d": _funding_average_14d(t, observations),
         "selection_metric": params.get("selection_metric"),
         "min_expected_net_edge_bps": _f(params.get("min_expected_net_edge_bps")),
         "low_vol_max_percentile": _f(params.get("low_vol_max_percentile")),
         "expected_hold_hours": _f(params.get("expected_hold_hours")),
         "breakeven_hours": _f(breakeven) if breakeven not in (None, "unreachable") else None,
-        "twap_entry_duration_minutes": params.get("twap_entry_duration_minutes"),
+        "twap_entry_duration_minutes": 0 if ctx.get("manual") else params.get("twap_entry_duration_minutes"),
     }
 
 
@@ -492,13 +505,15 @@ def _exposure_hours(orders, context, until, fill_times: dict[str, datetime] | No
     target = sum((Decimal(q) for q in quantities), Decimal(0))
     if target <= 0:
         return {"long": None, "short": None}
-    fill_times = fill_times or {}
     out = {}
     for leg in ("long", "short"):
+        filled = [o for o in orders if o.leg == leg and o.filled_quantity > 0]
+        if any(o.client_order_id not in (fill_times or {}) for o in filled):
+            out[leg] = None
+            continue
         hours = sum(((Decimal(1) if o.side == "BUY" else Decimal(-1)) * o.filled_quantity
-            * Decimal(str(max(0, (until - as_utc(fill_times.get(o.client_order_id) or o.updated_at))
-                              .total_seconds()))) / 3600
-            for o in orders if o.leg == leg), Decimal(0))
+                     * Decimal(str(max(0, (until - as_utc(fill_times[o.client_order_id])).total_seconds()))) / 3600
+                     for o in filled), Decimal(0))
         out[leg] = float(abs(hours) / target)
     return out
 
@@ -508,25 +523,36 @@ def trade_detail(rt: Runtime, trade_id: str) -> dict[str, Any]:
     eq = rt.repo.equity_series(trade_id)
     audit = rt.repo.audit_for(trade_id)
     ctx = t.context or {}
-    funding = rt.repo.funding_payments(trade_id)
+    funding = sorted(rt.repo.funding_payments(trade_id), key=lambda f: (as_utc(f.timestamp), f.id))
     orders = rt.repo.orders_for(trade_id)
+    slices = rt.repo.all_slices(trade_id)
+    entry_slices = [s for s in slices if s.phase == "entry"]
+    roles = {(leg.venue, leg.symbol): leg.role for leg in rt.repo.trade_legs(trade_id)}
+    roles.update({(o.venue, o.symbol): o.leg for o in orders})
+    roles.update({(t.long_venue, t.long_symbol): "long", (t.short_venue, t.short_symbol): "short"})
     fill_times: dict[str, datetime] = {}
-    for f in rt.repo.fills_for(trade_id):  # the earliest execution of each order is when it filled
+    for f in sorted(rt.repo.fills_for(trade_id), key=lambda f: as_utc(f.filled_at)):
         fill_times.setdefault(f.client_order_id, f.filled_at)
+    orders.sort(key=lambda o: (as_utc(fill_times.get(o.client_order_id) or o.updated_at), o.client_order_id))
     active = rt.engine.active.get(trade_id)
     base = (t.baseline_long_equity or 0) + (t.baseline_short_equity or 0)
     pnl_series = [{"at": _iso(e.recorded_at), "pnl": float(e.long_equity + e.short_equity - base)}
                   for e in eq if e.long_equity is not None and e.short_equity is not None and base]
-    cum, running = [], 0.0
+    cum, running = [], Decimal(0)
     for f in funding:
         if f.actual_payment is not None:
-            running += float(f.actual_payment)
-            cum.append({"at": _iso(f.timestamp), "total": running})
+            running += f.actual_payment
+            cum.append({"at": _iso(f.timestamp), "total": float(running)})
+    settled_count = sum(f.actual_payment is not None for f in funding)
     return {
         "id": t.id, "asset": t.asset, "state": t.state, "long": t.long_venue, "short": t.short_venue,
+        "run_mode": t.run_mode, "is_open": TradeState(t.state) not in TERMINAL,
         "shadow": bool(ctx.get("shadow")),
+        "manual": bool(ctx.get("manual")),
         "opened_at": _iso(t.opened_at), "closed_at": _iso(t.closed_at), "exit_reason": t.exit_reason,
         "target_per_leg_usd": float(t.target_notional_per_leg), "leverage": float(t.leverage),
+        "max_delta_imbalance_usd": float(max(t.max_delta_imbalance_usd, active.max_delta_usd) if active
+                                         else t.max_delta_imbalance_usd),
         "baseline_long_equity": _f(t.baseline_long_equity), "baseline_short_equity": _f(t.baseline_short_equity),
         "pnl": t.pnl, "money": _pnl_numbers(rt, t), "timing": _timing(rt, t), "pnl_series": pnl_series,
          "valuation_marks": {role: {"price": float(price), "at": _iso(at)}
@@ -538,23 +564,32 @@ def trade_detail(rt: Runtime, trade_id: str) -> dict[str, Any]:
                                         else "venue_account_transactions",
                       "equivalent_full_size_hours": _exposure_hours(orders, ctx, as_utc(t.closed_at) or rt.clock.now(),
                                                                     fill_times),
-                      "group": "shadow_research" if ctx.get("shadow") else "profit_gated"},
+                       "group": "manual_paper" if ctx.get("manual") else
+                                "shadow_research" if ctx.get("shadow") else "profit_gated"},
         "funding_cumulative": cum,
+        "funding_totals": {"recorded": settled_count, "unknown": len(funding) - settled_count,
+                           "net_usd": float(running) if settled_count else None},
         "prices": {"long_entry": _avg_price(orders, "long", False), "short_entry": _avg_price(orders, "short", False),
                    "long_exit": _avg_price(orders, "long", True), "short_exit": _avg_price(orders, "short", True)},
         "decision": ctx.get("decision"),
         "entry_snapshot": _entry_snapshot(t, rt.repo.funding_observations(trade_id)),
         "entry_plan": ctx.get("entry_plan"), "entry_stopped": ctx.get("entry_stopped"), "exit": ctx.get("exit"),
+        "entry_progress": {"planned": (ctx.get("entry_plan") or {}).get("slices"),
+                           "processed": len(entry_slices), "filled": sum(s.status == "FILLED" for s in entry_slices)},
+        "safety": {"controlled_exit_ratio": _f((ctx.get("params") or {}).get("controlled_exit_equity_ratio")),
+                   "emergency_exit_ratio": _f((ctx.get("params") or {}).get("emergency_exit_equity_ratio"))},
         "equity": [{"at": _iso(e.recorded_at), "long_ratio": _f(e.long_ratio), "short_ratio": _f(e.short_ratio),
                     "net_delta_usd": _f(e.net_delta_usd)} for e in eq],
         "slices": [{"phase": s.phase, "index": s.slice_index, "status": s.status,
                     "planned_usd": _f(s.planned_notional), "submit_gap_ms": s.submission_time_difference_ms,
-                    "at": _iso(s.long_submit_time)} for s in rt.repo.all_slices(trade_id)],
+                     "at": _iso(s.long_submit_time)} for s in slices],
         "orders": [{"id": o.client_order_id, "leg": o.leg, "side": o.side, "qty": _f(o.filled_quantity),
                     "price": _f(o.average_fill_price), "fee_usd": _f(o.fee_usd), "status": o.status,
-                    "reduce_only": o.reduce_only, "at": _iso(fill_times.get(o.client_order_id) or o.updated_at)}
-                   for o in orders],
-        "funding": [{"at": _iso(f.timestamp), "venue": f.venue, "rate": _f(f.rate), "payment_usd": _f(f.actual_payment)}
+                     "reduce_only": o.reduce_only, "at": _iso(fill_times.get(o.client_order_id) or o.updated_at),
+                     "time_kind": "fill" if o.client_order_id in fill_times else "record update"}
+                    for o in orders],
+        "funding": [{"at": _iso(f.timestamp), "venue": f.venue, "leg": roles.get((f.venue, f.symbol)),
+                     "rate": _f(f.rate), "payment_usd": _f(f.actual_payment)}
                     for f in funding],
         "timeline": [{"at": _iso(a.recorded_at), "kind": a.kind, "detail": a.data} for a in audit
                      if a.kind in ("state_transition", "heal_flatten", "trade_created")],

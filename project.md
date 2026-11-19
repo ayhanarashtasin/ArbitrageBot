@@ -1029,12 +1029,15 @@ Do not automatically use 4x just because it is the maximum.
 **LOCKED REQUIREMENT**
 
 ```text
-Entry duration = 6 hours
+Automatic entry duration = 6 hours
 ```
 
 ```env
 TWAP_ENTRY_DURATION_MINUTES=360
 ```
+
+The authenticated manual paper entry in §84 is the only scheduling exception. It does not change the automatic
+entry setting or the child cap.
 
 Maximum child order:
 
@@ -2728,3 +2731,81 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   while retaining all stated historical simulation limitations. Logs identify trades and use explicit UTC.
 - Reuse existing JSON context/audit/KV fields: no schema migration or historical trade deletion is required. Document
   implementation boundaries, unresolved external facts and operation in `architecture.md`.
+
+---
+
+# 80. USER-REQUESTED FUNDING VENUE ALLOWLIST (2026-11-18)
+
+- Restrict new funding discovery and selections to Binance, OKX, Bybit, Arcus, Gate, Deribit, Hyperliquid, Trade.xyz,
+  Lighter and Variational, retaining both USDT and USDC entries for Binance and Bybit (12 venue labels).
+  Arcus replaces both MEXC entries; MEXC remains available only for existing-position management and historical assessment.
+- Configure exact Zero Delta labels through `ZERO_DELTA_ALLOWED_VENUES`, across PostgreSQL and Dash sources.
+  Keep Hyperliquid and Trade.xyz distinct; do not include similarly named markets such as OKX xPerps or Ligher on RH.
+- Preserve historical records, original frozen-pick assessment and direct-venue management of existing positions.
+  Old assessment-only markets must not re-enter new candidate generation or selection.
+- Do not add exchange/trading support or bypass any verification, settlement-compatibility, risk or live gate merely
+  because a venue is allowlisted. No database migration, production restart or live enablement is implied.
+
+---
+
+# 81. USER-REQUESTED ENTRY DIAGNOSTICS AND BUG FIXES (2026-11-18)
+
+- Audit entry calculations and fix demonstrated data/verification bugs; do not force trades or weaken safeguards
+  simply because no recent selected opportunity passes.
+- Finish slow fee, funding-history and earnings checks before taking fresh funding and order-book snapshots on both
+  legs. Recheck book freshness after volatility computation; verification time counts toward provider-data age.
+- Missing profitability evidence waits for complete data and is not represented as a computed negative return.
+  Actual nonpositive/insufficient net forecasts still reject; preserve the existing cost model and thresholds.
+- Preserve paper mode, disabled live trading, configured shadow mode, historical records and protective management.
+  No schema migration or historical P&L rewrite is needed.
+
+---
+
+# 82. USER-REQUESTED ALTERNATE ENTRY PAIRS (2026-11-19)
+
+- In each sweep, check eligible tradable candidates from the history-validated shortlist in rank order, not only
+  the dashboard/replay picks. If a pair fails or waits, consider the next eligible alternative for the same coin.
+  Reserve part of the existing PostgreSQL screening budget for alternate executable routes; do not raise the
+  history-query budget or admit assessment-only markets to the entry list.
+- Keep the existing highlight count, one-pair-per-coin display setting, frozen research, and ranking metric. Keep
+  at most one unfinished trade per coin. Recheck waiting candidates without starting competing entries.
+- Preserve all strategy gates, portfolio and risk limits, and runtime mode. Test the fallback in paper mode.
+- Show actual shortlisted routes and their latest checks in The plan, separately from replay highlights. On
+  restart, rebuild the entry list from fresh discovery and recover unfinished trades from their saved instruments.
+  Recheck entry permissions before recording a trade if setup took time.
+
+---
+
+# 83. USER-REQUESTED DASHBOARD ACCURACY CHECK (2026-11-19)
+
+- Overview and The plan show the same scanner-ranked top three routes. Keep the one-per-coin replay highlights
+  and Market's 7-day average ranking distinctly labelled. Show when rankings and rechecks were made.
+- Use recorded execution data for fills, timing, funding and returns. Distinguish missing readings from zero and
+  separate simulated results from live results. Retain historical records and leave all trading thresholds unchanged.
+- A delayed or failed read must not freeze unrelated panels or be presented as fresh data.
+
+---
+
+# 84. USER-REQUESTED IMMEDIATE MANUAL PAPER ENTRY
+
+- Add **Entry → Open Trade** beside **Tradable** in the direct Market dashboard. Confirm the exact published route
+  and use the configured per-leg size; require the operator token. Never use a live client for this action.
+- Verify the pair against fresh exchange data and enforce the existing history, spread, volatility, profitability,
+  portfolio, one-trade-per-coin and kill-switch checks. Do not wait for an automatic scan or watch retry.
+- Simulate both equal-base legs immediately as a batch of capped paired children, consuming the quoted depth only
+  once. Keep the $100 child cap and the six-hour schedule for automatic entries. Do not queue unfinished manual
+  entry orders on failure or after restart; reconcile and unwind incomplete attempts.
+- Label these trades as manual, count them in the same paper risk limits, and keep them out of automatic performance
+  and forward-trial statistics. Use the usual post-entry monitoring and exits.
+
+---
+
+# 85. USER-REQUESTED TELEGRAM PAPER ENTRY
+
+- `/open COIN` in the allowlisted user's private Telegram chat is the request itself. Do not require a second
+  confirmation message. The command selects the highest-ranked fresh tradable Market route for the exact symbol
+  and follows the same immediate paper entry, checks and limits as §84. No live access, no waiting for a scan.
+- Commands are explicitly enabled and off by default. Use a numeric sender/chat allowlist; forwarded, edited,
+  stale, replayed and non-private messages cannot trade. Claim updates durably before attempting an entry.
+- Poll Telegram independently of the scanner and risk loop, and report the result without exposing any credential.
+  Save Telegram as the operator action's source, not as a separate execution or risk policy.

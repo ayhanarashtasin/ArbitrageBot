@@ -88,10 +88,10 @@ class SharedVenueProvider(VenueProvider):
         return self.cache[trade_row.id]
 
 
-def enter_fully(w: World):
-    w.open()
+def enter_fully(w: World, active=None):
+    active = active or w.open()
     w.step()  # slice 0 is due immediately
-    plan = w.engine.active["arb0001"].entry_plan
+    plan = active.entry_plan
     for _ in range(plan.slices):
         w.clock.advance(seconds=plan.interval.total_seconds())
         w.step()
@@ -106,7 +106,7 @@ def test_full_lifecycle_entry_hold_normal_exit_close():
     w = World()
     a = w.open()
     assert w.state() is TradeState.ENTERING and a.entry_plan.slices == 5  # $500 / $100
-    plan = enter_fully(w)
+    plan = enter_fully(w, a)
     assert w.state() is TradeState.HEDGED_OPEN and a.entry_done == plan.slices
 
     orders = w.repo.orders_for("arb0001")
@@ -164,10 +164,56 @@ def test_opening_requires_entries_allowed_and_room():
     w2 = World(settings_kw=dict(max_concurrent_trades=1))
     w2.open()
     with pytest.raises(RuntimeError, match="max_concurrent_trades"):
-        w2.open()
+        w2.open(asset="ETH")
     w3 = World(settings_kw=dict(max_notional_per_venue_usd=400))
     with pytest.raises(RuntimeError, match="max_notional_per_venue_usd"):
         w3.open()
+
+
+def test_engine_serializes_competing_routes_and_blocks_a_second_trade_for_the_same_coin():
+    w = World()
+    w.src["S2"] = FakeSource("S2", clock=w.clock)
+    first = make_pair_analytics("L", "S")
+    alternative = make_pair_analytics("L", "S2")
+    build = w.provider.build
+
+    async def compete():
+        preparing, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_build(pair, *args):
+            assert pair is first
+            preparing.set()
+            await release.wait()
+            return await build(pair, *args)
+
+        w.provider.build = slow_build
+        first_task = asyncio.create_task(w.engine.open_trade(first, {}))
+        await preparing.wait()
+        second_task = asyncio.create_task(w.engine.open_trade(alternative, {}, shadow=True))
+        await asyncio.sleep(0)
+        assert not second_task.done()
+        release.set()
+        await first_task
+        with pytest.raises(RuntimeError, match="already has an unfinished trade arb0001"):
+            await second_task
+
+    run(compete())
+    assert [t.short_venue for t in w.repo.all_trades()] == ["S"]
+
+
+def test_entry_rechecks_the_kill_switch_after_preparing_the_venues():
+    w = World()
+    build = w.provider.build
+
+    async def pause_during_setup(*args):
+        legs = await build(*args)
+        w.kill.pause("test", "while preparing")
+        return legs
+
+    w.provider.build = pause_during_setup
+    with pytest.raises(RuntimeError, match="paused"):
+        w.open()
+    assert w.repo.all_trades() == []
 
 
 def test_unsupported_venue_is_refused_before_any_record_is_created():
@@ -675,11 +721,13 @@ def test_a_hanging_venue_on_one_trade_does_not_freeze_the_other_trades():
     an unrelated trade for 36-49 s. Trades are now stepped together."""
     w = World()
     hanging = HangingSource("L", 100, clock=w.clock)
-    w.src.update({"L": hanging, "L2": FakeSource("L2", 100, clock=w.clock), "S2": FakeSource("S2", 100, clock=w.clock)})
+    w.src.update({"L": hanging, "L2": FakeSource("L2", 100, clock=w.clock, asset="ETH"),
+                  "S2": FakeSource("S2", 100, clock=w.clock, asset="ETH")})
 
     async def scenario():
         first = await w.engine.open_trade(make_pair_analytics("L", "S"), {"decision": {"outcome": "ENTER"}})
-        second = await w.engine.open_trade(make_pair_analytics("L2", "S2"), {"decision": {"outcome": "ENTER"}})
+        second = await w.engine.open_trade(make_pair_analytics("L2", "S2", asset="ETH"),
+                                           {"decision": {"outcome": "ENTER"}})
         hanging.block = asyncio.Event()
         cycle = asyncio.create_task(w.engine.run_once())
         for _ in range(200):

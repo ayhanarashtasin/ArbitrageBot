@@ -18,6 +18,7 @@ from app.core.trading_config import ResolvedParams, TradingSettings
 from app.domain.trade import TradeState
 from app.execution.engine import TradeEngine
 from app.notifications.notifier import Notifier
+from app.notifications.telegram_commands import TelegramCommands
 from app.persistence.repository import SELECTIONS_MIGRATION_KEY, Repository
 from app.workers.scanner import Scanner, scan_stale_seconds
 
@@ -47,9 +48,11 @@ def _brief(exc: BaseException) -> str:
 
 class Runner:
     def __init__(self, *, settings: TradingSettings, params: ResolvedParams, repo: Repository, engine: TradeEngine,
-                 scanner: Scanner, notifier: Notifier, health: Health, clock: Clock):
+                 scanner: Scanner, notifier: Notifier, health: Health, clock: Clock,
+                 telegram_commands: TelegramCommands | None = None):
         self.settings, self.params, self.repo = settings, params, repo
         self.engine, self.scanner, self.notifier, self.health, self.clock = engine, scanner, notifier, health, clock
+        self.telegram_commands = telegram_commands
         self._stop = asyncio.Event()
         self._last_error_alert = 0.0
         self._readiness_at = 0.0
@@ -83,7 +86,7 @@ class Runner:
         if self._live:
             await self.check_live_venues()  # first: it also measures each venue's clock for the signed requests
         manual = await self.engine.recover()
-        self.scanner.restore_watch()
+        self.scanner.restore_highlights()
         self.mark_database_health()
         self.health.mark("engine", not manual, "manual intervention needed" if manual else "recovered",
                          stale_after=ENGINE_STALE_SECONDS)
@@ -295,7 +298,7 @@ class Runner:
         while not self._stop.is_set():
             if await self._guard("watch", self.scanner.recheck_watch()):
                 # without this, one failed re-check left the watch (and overall health) red forever
-                self.health.mark("watch", True, f"{len(self.scanner.watch)} selected pairs waiting",
+                self.health.mark("watch", True, f"{len(self.scanner.watch)} candidate pairs waiting",
                                  stale_after=self._stale_after("watch"))
             await self._sleep(self.params.watch_interval_seconds)
 
@@ -309,8 +312,11 @@ class Runner:
         monitor = asyncio.create_task(self.loop_monitor.heartbeat())
         try:
             await self.startup()
-            await asyncio.gather(self.engine_loop(), self.scan_loop(), self.watch_loop(), self.maintenance_loop(),
-                                 self.migration_loop())
+            loops = [self.engine_loop(), self.scan_loop(), self.watch_loop(), self.maintenance_loop(),
+                     self.migration_loop()]
+            if self.telegram_commands is not None:
+                loops.append(self.telegram_commands.run(self._stop))
+            await asyncio.gather(*loops)
         finally:
             self.loop_monitor.stop()
             monitor.cancel()

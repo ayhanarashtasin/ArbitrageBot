@@ -290,21 +290,30 @@ class PairExecutor:
 
     # ---- slices --------------------------------------------------------------------------------
     async def entry_slice(self, index: int, notional: Decimal, attempt: int = 1,
-                          quantity: Decimal | None = None) -> SliceResult:
+                          quantity: Decimal | None = None, *, exact_quantity: bool = False) -> SliceResult:
         """Open one hedge slice: buy the long leg and sell the short leg at the same time, the SAME quantity on each.
 
-        `quantity` is the planned slice size (whole common lots). It is cut back if prices rose so far that it would
-        now be worth more than the $100 child cap (LOCKED) on either venue.
+        `quantity` is the planned slice size (whole common lots). It is cut back if prices rose above the child cap,
+        except for an exact paper quote: in that case refuse both legs instead of shrinking the pair.
         """
         lb, sb = await self.books()
         lp, sp = self._price(lb, Side.BUY), self._price(sb, Side.SELL)
-        cap = equal_quantity(self.params.twap_max_child_notional_usd, lp, sp, self.lot)
-        # The cap is on executable NOTIONAL, not the best quote. Walking deeper levels costs more.
-        lv = vwap_for_notional(lb, Side.BUY, self.params.twap_max_child_notional_usd)
-        sv = vwap_for_notional(sb, Side.SELL, self.params.twap_max_child_notional_usd)
-        if lv.sufficient_depth and sv.sufficient_depth:
-            cap = min(cap, round_down(min(lv.filled_quantity, sv.filled_quantity), self.lot))
-        qty = equal_quantity(notional, lp, sp, self.lot) if quantity is None else min(quantity, cap)
+        child_cap = self.params.twap_max_child_notional_usd
+        if exact_quantity:
+            if quantity is None or any(
+                price is None or price * quantity > child_cap
+                for price in (vwap_for_quantity(lb, Side.BUY, quantity), vwap_for_quantity(sb, Side.SELL, quantity))
+            ):
+                raise SliceRefused("The planned quantity no longer fits both books and the child order cap.")
+            qty = quantity
+        else:
+            cap = equal_quantity(child_cap, lp, sp, self.lot)
+            # The cap is on executable NOTIONAL, not the best quote. Walking deeper levels costs more.
+            lv = vwap_for_notional(lb, Side.BUY, child_cap)
+            sv = vwap_for_notional(sb, Side.SELL, child_cap)
+            if lv.sufficient_depth and sv.sufficient_depth:
+                cap = min(cap, round_down(min(lv.filled_quantity, sv.filled_quantity), self.lot))
+            qty = equal_quantity(notional, lp, sp, self.lot) if quantity is None else min(quantity, cap)
         self._check_min(qty, {"long": lp, "short": sp})
         self._check_slippage(lb, sb, qty)
         lq = sq = qty

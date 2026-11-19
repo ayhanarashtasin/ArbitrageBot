@@ -12,7 +12,7 @@ from decimal import Decimal
 
 from app.core.clock import Clock
 from app.core.trading_config import PAPER_FEES_BPS, DEFAULT_PAPER_FEE_BPS, ResolvedParams
-from app.domain.market import FeeSchedule
+from app.domain.market import FeeSchedule, InstrumentMeta
 from app.exchanges.base import ExchangeAdapter, ExchangeError
 from app.execution.pair_executor import Leg
 from app.execution.paper import PaperVenue
@@ -68,6 +68,17 @@ class PaperVenueProvider(VenueProvider):
             if inst is None:
                 raise UnsupportedVenue(f"unrecognised market identifier {leg.market_identifier!r}")
             meta = await source.resolve_symbol(inst.base, inst.quote, inst.settle)  # from the venue's own list
+            legs.append(Leg(role, self._paper(source, trade_id, role, params), meta))
+        return legs[0], legs[1]
+
+    def build_verified(self, pair: PairAnalytics, trade_id: str, params: ResolvedParams,
+                       metas: tuple[InstrumentMeta, InstrumentMeta]) -> tuple[Leg, Leg]:
+        """Use metadata resolved immediately before a manual paper attempt; no I/O after pricing the pair."""
+        legs = []
+        for role, leg, meta in zip(("long", "short"), (pair.long_leg, pair.short_leg), metas, strict=True):
+            source = self._source(leg.venue_name)
+            if source.name != meta.venue:
+                raise UnsupportedVenue(f"the verified market for {leg.venue_name} changed")
             legs.append(Leg(role, self._paper(source, trade_id, role, params), meta))
         return legs[0], legs[1]
 

@@ -272,7 +272,7 @@ def test_a_venue_symbol_belongs_to_one_open_trade_even_before_it_has_filled():
     w = LiveWorld()
     w.open()  # no fills yet, so the venue holds no position
     with pytest.raises(Exception, match="already used by open trade arb0001"):
-        w.open()
+        run(w.provider.build(make_pair_analytics("L", "S"), "arb0002", w.params))
 
 
 def test_a_venue_that_failed_its_readiness_check_cannot_open_a_trade():

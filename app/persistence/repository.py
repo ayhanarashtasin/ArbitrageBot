@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine, event, func, select, update
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -172,6 +172,28 @@ class Repository:
                 s.add(m.KeyValue(key=key, value=_json_safe(value), updated_at=self.clock.now()))
             else:
                 row.value, row.updated_at = _json_safe(value), self.clock.now()
+
+    def claim_telegram_open(self, bot_id: int, update_id: int, sent_at: int) -> bool:
+        """Durable at-most-once claim before execution. Never buffer or defer a failed write."""
+        key = f"telegram_open:{bot_id}"
+        value = {"sent_at": str(sent_at), "update_id": str(update_id)}
+        try:
+            with self.session() as s:
+                row = s.get(m.KeyValue, key)
+                if row is None:
+                    s.add(m.KeyValue(key=key, value=value, updated_at=self.clock.now()))
+                    return True
+                previous = row.value
+                # After a long idle period Telegram can restart the update sequence at a smaller ID.
+                if (sent_at, update_id) <= (int(previous["sent_at"]), int(previous["update_id"])):
+                    return False
+                result = s.execute(update(m.KeyValue).where(
+                    m.KeyValue.key == key, m.KeyValue.value["sent_at"].as_string() == previous["sent_at"],
+                    m.KeyValue.value["update_id"].as_string() == previous["update_id"],
+                ).values(value=value, updated_at=self.clock.now()))
+                return result.rowcount == 1
+        except IntegrityError:
+            return False  # another claimant inserted the same bot's state first
 
     def save_summary_batch(self, batch: dict) -> None:
         with self.session() as s:

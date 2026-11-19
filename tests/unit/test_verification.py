@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 
 
@@ -229,3 +230,14 @@ def test_cost_breakdown_and_breakeven_reconcile_with_the_entry_gate():
     rate = D(m["conservative_net_funding_per_hour"])
     assert D(m["breakeven_hours"]) * rate * 10000 == costs
     assert D(m["breakeven_hours"]) < D(m["expected_hold_hours"])
+
+
+def test_unavailable_profit_forecast_waits_without_claiming_a_negative_profit_estimate():
+    long = data("0")
+    long = replace(long, funding=long.funding.model_copy(update={"next_funding_time": None}))
+    decision = run(long=long)
+    assert decision.outcome is Outcome.WAIT
+    availability = next(c for c in decision.checks if c.name == "profit_forecast_available")
+    profit = next(c for c in decision.checks if c.name == "expected_net_edge")
+    assert not availability.passed and availability.blocking == "wait"
+    assert not profit.passed and profit.blocking == "wait" and profit.value == "unavailable"

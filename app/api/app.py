@@ -1,4 +1,4 @@
-"""HTTP API: health, state and the authenticated kill switch (project.md sections 49, 50).
+"""HTTP API: health, state, and authenticated operator actions (project.md sections 49, 50).
 
 /health and /state are read-only and contain no secrets. Admin actions need the X-Admin-Token header to match
 ADMIN_API_TOKEN; when that variable is unset the admin endpoints are disabled entirely.
@@ -18,7 +18,10 @@ from pydantic import BaseModel, Field
 from app.api import dashboard as dash
 from app.bootstrap import Runtime, build_runtime
 from app.core.instance_lock import InstanceLock
+from app.domain.trade import TradeState
+from app.exchanges.base import ExchangeError
 from app.persistence.repository import DB_OUTAGE_ERRORS
+from app.workers.scanner import ManualEntryRejected
 
 STATIC = Path(__file__).resolve().parent / "static"
 log = logging.getLogger(__name__)
@@ -52,6 +55,10 @@ async def stop_runner(runner, task: asyncio.Task | None) -> None:
 class AdminAction(BaseModel):
     actor: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=3, max_length=300)
+
+
+class ManualPaperEntryAction(BaseModel):
+    opportunity_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> FastAPI:
@@ -106,7 +113,7 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
             "links": {"dashboard": "/dashboard", "health": "/health", "state": "/state", "api_docs": "/docs"},
         }
 
-    # ---- read-only dashboard: a page plus JSON it polls. No secrets, no actions. -----------------
+    # ---- dashboard page and read-only snapshots ------------------------------------------------
     @app.get("/dashboard", include_in_schema=False)
     def dashboard_page():
         return FileResponse(STATIC / "dashboard.html", headers={"Cache-Control": "no-store"})
@@ -116,20 +123,24 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
         return Response(status_code=204)
 
     @app.get("/api/overview")
-    def api_overview():
-        return dash.overview(rt())
+    def api_overview(all_scans: bool = False):
+        return dash.overview(rt(), all_scans=all_scans)
 
     @app.get("/api/decisions")
     def api_decisions(limit: int = 60):
         return dash.decisions(rt(), max(1, min(limit, 300)))
 
     @app.get("/api/opportunities")
-    def api_opportunities():
+    async def api_opportunities():
         return dash.opportunities(rt())
 
     @app.get("/api/selection")
     def api_selection():
         return dash.selection(rt())
+
+    @app.get("/api/entry-candidates")
+    async def api_entry_candidates():
+        return rt().scanner.entry_candidates_view()
 
     @app.get("/api/selection/track-record")
     def api_selection_track_record(limit: int = 60):
@@ -181,6 +192,27 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
                                                        "loss_reentry_cooldown_minutes")
                                            if getattr(r.params, k) is None],
         }
+
+    @app.post("/admin/manual-paper-entry", status_code=201, dependencies=[Depends(admin)])
+    async def manual_paper_entry(body: ManualPaperEntryAction, response: Response):
+        r = rt()
+        if r.params.run_mode != "paper" or not r.engine.supports_manual_paper:
+            raise HTTPException(409, "Manual entry is available only in paper mode.")
+        try:
+            active = await r.scanner.open_market_paper(body.opportunity_id)
+        except ManualEntryRejected as exc:
+            raise HTTPException(409, {"message": str(exc), "checks": [dash.PLAIN.get(c, c) for c in exc.checks]}) from exc
+        except DB_OUTAGE_ERRORS as exc:
+            raise HTTPException(503, "The database is unavailable. Check Trades before trying again.") from exc
+        except ExchangeError as exc:
+            raise HTTPException(503, "Exchange data became unavailable. Check Trades before trying again.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, r.notifier.scrub(str(exc))) from exc
+        opened = active.state is TradeState.HEDGED_OPEN
+        if not opened:
+            response.status_code = 409 if active.state is TradeState.CLOSED else 202
+        return {"trade_id": active.id, "run_mode": "paper", "state": active.state.value, "opened": opened,
+                "message": ("Paper trade opened." if opened else active.gate_wait or "Paper entry did not complete.")}
 
     @app.post("/admin/pause-new-entries", dependencies=[Depends(admin)])
     def pause(body: AdminAction):

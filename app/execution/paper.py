@@ -9,6 +9,7 @@ The venue can be told to misbehave (reject, time out after filling, fill partial
 paths in project.md sections 28, 29 and 67 can be exercised.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -100,6 +101,7 @@ class PaperVenue(ExchangeAdapter):
         self.model = FillModel()
         self.connected = True  # tests flip this to simulate a disconnect
         self._marks: dict[str, Decimal] = {}
+        self._entry_quote: tuple[InstrumentMeta, OrderBook] | None = None
         self.entry_permitted = lambda: True
 
     # ---- market data: delegated to the real source ---------------------------------------------
@@ -128,6 +130,9 @@ class PaperVenue(ExchangeAdapter):
 
     async def get_order_book(self, symbol: str, depth: int = 50) -> OrderBook:
         self._need_connection()
+        if self._entry_quote is not None and self._entry_quote[0].symbol == symbol:
+            # This child has its own allocation of already verified depth. Keep the original market mark.
+            return self._entry_quote[1]
         book = await self._src.get_order_book(symbol, depth)
         if book.best_bid and book.best_ask:
             self._marks[symbol] = (book.best_bid + book.best_ask) / 2
@@ -263,6 +268,15 @@ class PaperVenue(ExchangeAdapter):
         return [f for f in self.fills if symbol is None or f.symbol == symbol]
 
     # ---- orders --------------------------------------------------------------------------------
+    @contextmanager
+    def use_entry_quote(self, meta: InstrumentMeta, book: OrderBook):
+        """Scope an immediate paper order to one pre-allocated child quote; never used for risk or exit pricing."""
+        self._entry_quote = (meta, book)
+        try:
+            yield
+        finally:
+            self._entry_quote = None
+
     async def place_order(self, symbol: str, side: Side, quantity: Decimal, *, client_order_id: str,
                           price: Decimal | None = None, reduce_only: bool = False) -> OrderState:
         self._need_connection()
@@ -303,7 +317,9 @@ class PaperVenue(ExchangeAdapter):
             if remaining <= 0:
                 break
         avg = (spent / filled) if filled > 0 else None
-        meta = next((i for i in await self._src.list_instruments() if i.symbol == symbol), None)
+        quote = self._entry_quote
+        meta = (quote[0] if quote is not None and quote[0].symbol == symbol else
+                next((i for i in await self._src.list_instruments() if i.symbol == symbol), None))
         if meta is not None and meta.qty_step > 0 and filled > 0:
             filled = (filled // meta.qty_step) * meta.qty_step  # venues only fill in whole steps
             if filled == 0:

@@ -117,7 +117,15 @@ button.chip{cursor:pointer}
 .tag.warn{background:var(--warn-soft);color:var(--warn)} .tag.info{background:var(--info-soft);color:var(--info)}
 .btn{display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 12px;border-radius:var(--r-sm);border:1px solid var(--control);background:var(--surface);color:var(--text);font-size:.84rem;font-weight:550;cursor:pointer;transition:background var(--t),border-color var(--t)}
 .btn:hover{background:var(--muted-bg)}
+.btn:disabled{color:var(--text-muted);cursor:not-allowed}
 .btn[aria-pressed="true"]{border-color:var(--warn-fill);color:var(--warn)}
+.btn.entry-primary{border-color:var(--info);color:var(--info);background:var(--info-soft)}
+.entry-dialog{width:min(440px,calc(100% - 32px));max-height:calc(100% - 32px);overflow:auto;margin:auto;padding:var(--s5);color:var(--text);background:var(--surface);border:1px solid var(--control);border-radius:var(--r-lg)}
+.entry-dialog::backdrop{background:color-mix(in srgb,var(--axis) 38%,transparent)}
+.entry-dialog form{display:grid;gap:var(--s3);margin-top:var(--s4)}
+.entry-dialog label{font-size:.86rem;font-weight:600;color:var(--text-2)}
+.entry-dialog input{display:block;width:100%;min-height:38px;margin-top:var(--s1);padding:0 var(--s3);background:var(--surface-2);border:1px solid var(--control);border-radius:var(--r-sm)}
+.entry-actions{display:flex;flex-wrap:wrap;gap:var(--s2);justify-content:flex-end}
 .empty{display:flex;align-items:center;gap:var(--s3);padding:var(--s4);border:1px dashed var(--border);border-radius:var(--r);color:var(--text-muted);font-size:.88rem;background:var(--surface-2)}
 .empty .ico{width:1.4em;height:1.4em;color:var(--text-muted)}
 .skeleton{height:14px;border-radius:6px;background:linear-gradient(90deg,var(--muted-bg),var(--surface-2),var(--muted-bg));background-size:200% 100%;animation:shimmer 1.4s linear infinite;margin:10px 0}
@@ -266,7 +274,7 @@ details[open]>summary::before{transform:rotate(45deg)}
       <span class="brand-mark" id="brand-icon"></span><span><b>Arbitrage Bot</b><small>Console</small></span>
     </a>
     <nav aria-label="Sections"><ul class="nav" id="nav"></ul></nav>
-    <div class="side-foot"><b>Paper mode</b><br>Real market data, simulated money. This page is read-only.</div>
+    <div class="side-foot" id="side-mode">Read-only dashboard.</div>
   </aside>
   <div class="main-col">
     <header class="topbar">
@@ -280,9 +288,10 @@ details[open]>summary::before{transform:rotate(45deg)}
     <div class="sr" aria-live="polite" id="announce"></div>
     <main id="main" tabindex="-1">
       <noscript><div class="empty">This dashboard needs JavaScript to load the bot's data.</div></noscript>
+      <div id="view-freshness"></div>
 
       <section class="view" data-view="overview" aria-labelledby="h-overview">
-        <div class="view-head"><div><h1 id="h-overview" tabindex="-1">Overview</h1><p>How the paper strategy is doing, what is open, and what the bot is watching.</p></div></div>
+        <div class="view-head"><div><h1 id="h-overview" tabindex="-1">Overview</h1><p>Strategy performance, open trade records, and the bot's current entry routes.</p></div></div>
         <div id="ov-banner"></div>
         <div class="kpis" id="ov-kpis"></div>
         <div class="stats" id="ov-stats"></div>
@@ -291,13 +300,13 @@ details[open]>summary::before{transform:rotate(45deg)}
           <div class="card"><div class="card-head"><h2>Open trades</h2><a href="#/trades">All trades<span id="i-arrow1"></span></a></div><div id="ov-open"></div></div>
         </div>
         <div class="grid cols-2 mt">
-          <div class="card"><div class="card-head"><h2>Selected pairs</h2><a href="#/plan">The plan<span id="i-arrow2"></span></a></div><div id="ov-picks"></div></div>
+          <div class="card"><div class="card-head"><h2>Top 3 entry routes</h2><a href="#/plan">All entry candidates<span id="i-arrow2"></span></a></div><div id="ov-picks"></div></div>
           <div class="card"><div class="card-head"><h2>Needs attention</h2><a href="#/scanner">All alerts<span id="i-arrow3"></span></a></div><div id="ov-alerts"></div></div>
         </div>
       </section>
 
       <section class="view" data-view="trades" aria-labelledby="h-trades" hidden>
-        <div class="view-head"><div><h1 id="h-trades" tabindex="-1">Trades</h1><p>Every paper trade. Open one to see its timing, charts, why it opened, and every order.</p></div></div>
+        <div class="view-head"><div><h1 id="h-trades" tabindex="-1">Trades</h1><p>Saved trade records, labelled by mode. Open one for timing, charts, entry checks, and recorded orders.</p></div></div>
         <div class="toolbar"><div class="seg" id="tr-filter" role="group" aria-label="Show trades"></div><span class="count-note" id="tr-count"></span></div>
         <div id="tr-table"></div>
         <div class="card mt"><div class="card-head"><h2>Where the profit comes from</h2><span class="muted" style="font-size:.8rem">per trade, before closing costs for open trades</span></div><div id="tr-breakdown"></div></div>
@@ -312,10 +321,14 @@ details[open]>summary::before{transform:rotate(45deg)}
       </section>
 
       <section class="view" data-view="plan" aria-labelledby="h-plan" hidden>
-        <div class="view-head"><div><h1 id="h-plan" tabindex="-1">The plan</h1><p>Alex's four steps: identify, select, simulate, then verify and trade. Only the selected pairs can reach the live checks.</p></div><span class="muted" id="pl-when" style="font-size:.84rem"></span></div>
+        <div class="view-head"><div><h1 id="h-plan" tabindex="-1">The plan</h1><p>Alex's four steps: identify, select, simulate, then verify and trade. Entry candidates and their alternatives are separate from the replay highlights.</p></div><span class="muted" id="pl-when" style="font-size:.84rem"></span></div>
         <div class="stepper" id="pl-steps"></div>
-        <div class="card"><div class="card-head"><h2>Selected pairs the bot can trade</h2><span class="muted" style="font-size:.8rem">these go to the live checks and forward paper trials</span></div><div id="pl-tradable"></div></div>
-        <div class="card mt"><div class="card-head"><h2>Best pairs in the whole market</h2><span class="muted" style="font-size:.8rem">tradable or not, so the real best opportunities stay visible</span></div><div id="pl-overall"></div></div>
+        <div class="card"><div class="card-head"><h2>Top tradable plans</h2><a href="#/decisions">Decision history</a></div>
+          <div id="pl-top"></div>
+          <div class="toolbar"><label class="search"><span id="i-search3"></span><span class="sr">Filter entry candidates</span><input id="pl-q" type="search" placeholder="Filter coin or exchange" autocomplete="off"></label><span class="count-note" id="pl-entry-count"></span></div>
+          <div id="pl-entries"></div></div>
+        <div class="card mt"><div class="card-head"><h2>Replay highlights · tradable picks</h2><span class="muted" style="font-size:.8rem">historical picks, not a limit on entry checks</span></div><div id="pl-tradable"></div></div>
+        <div class="card mt"><div class="card-head"><h2>Replay highlights · all venues</h2><span class="muted" style="font-size:.8rem">within the scanned universe, including routes the bot cannot trade</span></div><div id="pl-overall"></div></div>
         <div class="card mt"><div class="card-head"><h2>Walk-forward check</h2><span class="muted" style="font-size:.8rem">the same selection a week ago, tested on the week it could not see</span></div><div id="pl-wf"></div></div>
         <div class="card mt"><div class="card-head"><h2>Track record</h2><span class="muted" style="font-size:.8rem">saved picks, scored one week later</span></div><div id="pl-track"></div></div>
         <p class="note" id="pl-note"></p>
@@ -325,34 +338,48 @@ details[open]>summary::before{transform:rotate(45deg)}
         <div class="view-head"><div><h1 id="h-scanner" tabindex="-1">Scanner</h1><p>What the latest sweep of Zero Delta read, what passed, and why pairs were turned down.</p></div><span class="muted" id="sc-when" style="font-size:.84rem"></span></div>
         <div class="card"><div class="card-head"><h2>Latest sweep</h2><span id="sc-state"></span></div><div id="sc-funnel"></div></div>
         <div class="grid cols-2 mt">
-          <div class="card"><div class="card-head"><h2>Why nothing was traded</h2></div><div id="sc-blockers"></div></div>
+          <div class="card"><div class="card-head"><h2>Most frequent entry blockers</h2></div><div id="sc-blockers"></div></div>
           <div class="card"><div class="card-head"><h2>Alerts</h2><div class="seg" id="sc-sev" role="group" aria-label="Alert severity"></div></div><div id="sc-alerts" style="max-height:420px;overflow:auto"></div></div>
         </div>
         <div class="card mt"><div class="card-head"><h2>Coins with pairs</h2><label class="search"><span id="i-search1"></span><span class="sr">Filter coins</span><input id="sc-q" type="search" placeholder="Filter coins" autocomplete="off"></label></div><div id="sc-coins"></div></div>
       </section>
 
       <section class="view" data-view="market" aria-labelledby="h-market" hidden>
-        <div class="view-head"><div><h1 id="h-market" tabindex="-1">Market</h1><p id="mk-description">The strongest funding spreads across every coin Zero Delta lists, from the latest sweep (7-day averages, annualised).</p></div></div>
+        <div class="view-head"><div><h1 id="h-market" tabindex="-1">Market</h1><p id="mk-description">7-day funding rankings from the latest completed scan.</p></div><span class="muted" id="mk-when" style="font-size:.84rem"></span></div>
         <div class="toolbar"><label class="search"><span id="i-search2"></span><span class="sr">Search pairs</span><input id="mk-q" type="search" placeholder="Search coin or exchange" autocomplete="off"></label>
           <label class="toggle"><input type="checkbox" id="mk-tradable"> Tradable by the bot only</label><span class="count-note" id="mk-count"></span></div>
+        <div id="mk-entry-result" role="status"></div>
         <div id="mk-table"></div>
-        <p class="note">"Tradable" means both exchanges have a working connector and are different exchanges. A tradable pair must still pass every live check before the bot enters.</p>
+        <p class="note">"Tradable" means both exchanges are supported and enabled for this mode. It does not mean the route has passed entry checks. See <a class="link" href="#/plan">The plan</a> for the bot's ranking and current checks.</p>
+        <p class="note"><b>Open Trade</b> checks the pair now and tries to fill both sides immediately in paper mode. It requires an operator token and cannot send live orders.</p>
       </section>
 
       <section class="view" data-view="decisions" aria-labelledby="h-decisions" hidden>
-        <div class="view-head"><div><h1 id="h-decisions" tabindex="-1">Decisions</h1><p>Every live check of a selected pair: what it measured, and why the bot entered, waited or turned it down.</p></div></div>
+        <div class="view-head"><div><h1 id="h-decisions" tabindex="-1">Decisions</h1><p>Recent exchange checks for entry candidates, including alternatives: why the bot entered, waited or turned a pair down.</p></div></div>
         <div class="toolbar"><div class="seg" id="dc-filter" role="group" aria-label="Show decisions"></div><span class="count-note" id="dc-count"></span></div>
         <div id="dc-table"></div>
       </section>
 
       <section class="view" data-view="settings" aria-labelledby="h-settings" hidden>
-        <div class="view-head"><div><h1 id="h-settings" tabindex="-1">Settings</h1><p>The rules the bot runs under, the paper-mode choices, and the health of each part.</p></div></div>
+        <div class="view-head"><div><h1 id="h-settings" tabindex="-1">Settings</h1><p>Current runtime settings, strategy limits, and the health of each part.</p></div></div>
         <div class="grid cols-2" id="st-rules"></div>
         <div class="card mt"><div class="card-head"><h2>System health</h2><span id="st-health-sum"></span></div><div id="st-health"></div></div>
       </section>
     </main>
   </div>
 </div>
+
+<dialog id="mk-entry-dialog" class="entry-dialog" aria-labelledby="mk-entry-title" aria-describedby="mk-entry-note">
+  <h2 id="mk-entry-title">Open a paper trade</h2>
+  <dl id="mk-entry-review" class="kv mt"></dl>
+  <p id="mk-entry-note" class="note">Both legs will be simulated right away if the entry checks pass. No real orders will be placed.</p>
+  <form id="mk-entry-form">
+    <label for="mk-entry-token">Operator token <input id="mk-entry-token" type="password" autocomplete="off" required autofocus></label>
+    <p id="mk-entry-status" class="muted" role="status"></p>
+    <div class="entry-actions"><button type="button" class="btn" id="mk-entry-cancel">Cancel</button>
+      <button type="submit" class="btn entry-primary" id="mk-entry-confirm">Open Paper Trade</button></div>
+  </form>
+</dialog>
 
 <script>
 "use strict";
@@ -363,13 +390,18 @@ const icon = (name, extra = "") => `<svg class="ico ${extra}" viewBox="0 0 256 2
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n, d = 2) => n == null || isNaN(n) ? "n/a" : Number(n).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
-const money = (n, d = 2) => (n == null || isNaN(n)) ? "n/a" : (Number(fmt(Math.abs(n), d)) === 0 ? "" : n < 0 ? "−" : "") + "$" + fmt(Math.abs(n), d);
-const signMoney = (n, d = 2) => (n == null || isNaN(n)) ? "n/a" : (Number(fmt(Math.abs(n), d)) === 0 ? "$" + fmt(0, d) : (n < 0 ? "−" : "+") + "$" + fmt(Math.abs(n), d));
+const money = (n, d = 2) => (n == null || isNaN(n)) ? "n/a" : (n < 0 && Number(Math.abs(n).toFixed(d)) ? "−" : "") + "$" + fmt(Math.abs(n), d);
+const signMoney = (n, d = 2) => (n == null || isNaN(n)) ? "n/a" : (Number(Math.abs(n).toFixed(d)) ? (n < 0 ? "−" : "+") : "") + "$" + fmt(Math.abs(n), d);
 const cls = n => n == null || isNaN(n) || Math.abs(n) < 0.005 ? "" : n > 0 ? "pos" : "neg";
 const pct = (n, d = 1) => n == null || isNaN(n) ? "n/a" : fmt(n, d) + "%";
-const time = iso => iso ? new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}) : "n/a";
-const hm = iso => iso ? new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "n/a";
-const dt = iso => iso ? new Date(iso).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "n/a";
+const priceDigits = n => n > 0 ? Math.min(12, Math.max(2, 3 - Math.floor(Math.log10(n)))) : 2;
+const time = iso => iso ? new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC"}) : "n/a";
+const hm = iso => iso ? new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", timeZone: "UTC"}) : "n/a";
+const dt = iso => iso ? new Date(iso).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC"}) : "n/a";
+const dated = (at, text) => at ? `${text} ${dt(at)} UTC` : "Not yet published";
+const metricName = metric => metric === "median" ? "median" : metric === "mean" ? "average" : "";
+const isOpen = t => t.is_open ?? !["CLOSED", "REJECTED", "DATA_INSUFFICIENT", "EXCHANGE_MISMATCH"].includes(t.state);
+const tradeMode = t => t.run_mode === "live" ? "Live" : t.run_mode === "paper" ? "Paper" : "Mode unknown";
 let serverNow = null;  // the bot's own clock: "x ago" must not depend on the browser's clock
 const ago = iso => { if (!iso) return "never"; const s = Math.max(0, ((serverNow ? new Date(serverNow) : Date.now()) - new Date(iso)) / 1000);
   return s < 90 ? Math.round(s) + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; };
@@ -426,6 +458,7 @@ const human = text => String(text || "").replace(/ZERO_DELTA_EXCHANGE_MISMATCH\s
 const plainReason = s => /_/.test(s) ? plain(s) : s;
 const plain = key => CHECK[key] || String(key).replaceAll("_", " ");
 const plainList = s => String(s || "").split(",").map(x => x.trim()).filter(Boolean).map(plain);
+const distinctChecks = names => names.filter(n => !n.endsWith("_rate_matches") || !names.includes(n.replace("_rate_matches", "_reference_available")));
 const RISK = {PAUSE_SLICES: "Paused: data stale", HEAL_DELTA: "Repairing hedge", DEGRADED: "Venue unreachable", CONTROLLED_EXIT: "30% exit started",
   EMERGENCY_EXIT: "Emergency exit", NORMAL_EXIT: "Normal exit"};
 
@@ -456,7 +489,7 @@ function timeChart(series, opts) {
     g += `<line class="gl" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${opts.fmt ? opts.fmt(v, span) : fmt(v, 0)}</text>`;
   const long = (tmax - tmin) > 86400000;
   for (let k = 0; k <= 3; k++) { const t = tmin + (tmax - tmin) * k / 3;
-    g += `<text x="${x(t)}" y="${H - 8}" text-anchor="${k === 0 ? "start" : k === 3 ? "end" : "middle"}">${new Date(t).toLocaleString([], long ? {month: "short", day: "numeric", hour: "2-digit"} : {hour: "2-digit", minute: "2-digit"})}</text>`; }
+    g += `<text x="${x(t)}" y="${H - 8}" text-anchor="${k === 0 ? "start" : k === 3 ? "end" : "middle"}">${long ? dt(new Date(t)) : hm(new Date(t))}</text>`; }
   (opts.lines || []).forEach(l => { g += `<line x1="${L}" x2="${W - R}" y1="${y(l.at)}" y2="${y(l.at)}" stroke="${l.color}" stroke-dasharray="5 4" stroke-width="1.2"/><text x="${W - R - 4}" y="${y(l.at) - 5}" text-anchor="end" style="fill:${l.color}">${esc(l.label)}</text>`; });
   series.forEach((s, si) => {
     const pts = s.points.filter(p => p.v != null); if (!pts.length) return;
@@ -483,9 +516,11 @@ let data = {}, detail = null, detailFor = null;
 
 /* ---------- routing: every view has its own address (deep links and the back button work) ---------- */
 function parseHash() {
-  const p = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  let p;
+  try { p = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent); }
+  catch { return {view: "overview"}; }
   if (p[0] === "trades" && p[1]) return {view: "trade", tradeId: p[1], tab: ["summary", "charts", "why", "activity"].includes(p[2]) ? p[2] : "summary"};
-  return {view: TITLES[p[0]] ? p[0] : "overview"};
+  return {view: Object.hasOwn(TITLES, p[0]) ? p[0] : "overview"};
 }
 function route(userNavigated) {
   const r = parseHash(), changed = r.view !== ui.view || r.tradeId !== ui.tradeId;
@@ -494,9 +529,9 @@ function route(userNavigated) {
   const navKey = ui.view === "trade" ? "trades" : ui.view;
   document.querySelectorAll("#nav a").forEach(a => a.dataset.key === navKey ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   document.title = (ui.view === "trade" ? `Trade ${ui.tradeId}` : TITLES[ui.view]) + " · Arbitrage Bot Console";
-  if (ui.view === "trade" && detailFor !== ui.tradeId) { detail = null; loadDetail(); }
+  if (ui.view === "trade" && detailFor !== ui.tradeId) { detail = null; detailFor = null; delete errors.detail; }
   render();
-  if (changed && Object.keys(data).length) refresh();  /* the new view's own data, now rather than at the next tick */
+  if (changed && userNavigated) refresh(true);
   if (userNavigated && changed) { window.scrollTo(0, 0); const h = document.querySelector(`.view[data-view="${ui.view}"] h1`); (h || $("main")).focus({preventScroll: true}); }
 }
 window.addEventListener("hashchange", () => route(true));
@@ -504,32 +539,47 @@ window.addEventListener("hashchange", () => route(true));
 /* keep open <details> and focused filters across the 5-second refresh */
 function setHTML(el, html) {
   if (!el) return;
+  if (el._lastHTML === html) return;
   const open = [...el.querySelectorAll("details[open][data-key]")].map(d => d.dataset.key);
-  if (el.innerHTML === html) return;
+  const scroll = [...el.querySelectorAll(".table-wrap")].map(n => [n.scrollLeft, n.scrollTop]);
+  el._lastHTML = html;
   el.innerHTML = html;
   open.forEach(k => { const d = el.querySelector(`details[data-key="${CSS.escape(k)}"]`); if (d) d.open = true; });
+  el.querySelectorAll(".table-wrap").forEach((n, i) => { if (scroll[i]) [n.scrollLeft, n.scrollTop] = scroll[i]; });
 }
 
 /* ---------- chrome: nav, status, header ---------- */
 function renderNav() {
-  const open = (data.trades || []).filter(t => !["CLOSED", "REJECTED"].includes(t.state)).length;
+  const open = data.overview?.open_trades ?? (data.trades || []).filter(isOpen).length;
   setHTML($("nav"), NAV.map(([k, t, i]) => `<li><a href="#/${k}" data-key="${k}" ${((ui.view === "trade" ? "trades" : ui.view) === k) ? 'aria-current="page"' : ""}>${icon(i)}<span>${t}</span>${k === "trades" && open ? `<span class="count" aria-label="${open} open">${open}</span>` : ""}</a></li>`).join(""));
 }
 function renderStatus() {
-  const o = data.overview; if (!o) return;
+  const o = data.overview;
+  if (!o) { if (ui.failed) $("updated-text").textContent = "Cannot reach the bot, retrying…"; return; }
   serverNow = o.now;
   const k = o.kill_switch;
   const entries = k.emergency_flatten ? ["bad", "Emergency flatten on", "lightning"] : k.pause_new_entries ? ["warn", "New entries paused", "prohibit"]
-    : o.blocked_reason ? ["bad", "New trades blocked", "prohibit"] : o.entry_guards?.profit_gated_block ? ["warn", "Profit-gated entries blocked", "prohibit"] : ["good", "Scanning for entries", "scan"];
-  const bad = Object.entries(o.health).filter(([, c]) => !c.ok);
+    : o.blocked_reason ? ["bad", "New trades blocked", "prohibit"] : o.provider_block ? ["bad", "Provider data unavailable", "warning-circle"]
+    : o.entry_guards?.profit_gated_block ? ["warn", "Profit-gated entries blocked", "prohibit"]
+    : o.sweep?.progress?.running ? ["info", "Scan in progress", "scan"]
+    : o.sweep?.watching ? ["info", `${o.sweep.watching} watching`, "hourglass"] : ["info", "Waiting for next scan", "clock"];
+  const health = healthSummary(o);
   setHTML($("status"), [
     `<span class="chip info">${icon("shield-check")}${esc(o.mode.toUpperCase())} mode</span>`,
     `<span class="chip ${o.live_trading_enabled ? "bad" : "good"}">${icon(o.live_trading_enabled ? "warning" : "check-circle")}Live trading ${o.live_trading_enabled ? "ON" : "off"}</span>`,
     `<span class="chip ${entries[0]}" title="${esc(o.blocked_reason || "")}">${icon(entries[2])}${entries[1]}</span>`,
-    `<a class="chip ${bad.length ? "bad" : "good"}" href="#/settings" title="${esc(Object.entries(o.health).map(([n, c]) => `${n}: ${c.ok ? "ok" : "problem"} (${c.detail})`).join("\n"))}">${icon(bad.length ? "warning-circle" : "pulse")}${bad.length ? `${bad.length} health problem${bad.length > 1 ? "s" : ""}` : "All systems healthy"}</a>`
+    `<a class="chip ${health[0]}" href="#/settings" title="${esc(Object.entries(o.health).map(([n, c]) => `${n}: ${c.ok ? "ok" : "problem"} (${c.detail})`).join("\n"))}">${icon(health[2])}${health[1]}</a>`
   ].join(""));
-  $("updated-text").textContent = ui.failed ? "Cannot reach the bot, retrying…" : `${ui.paused ? "Paused" : "Live"} · updated ${time(o.now)}`;
+  setHTML($("side-mode"), `<b>${esc(tradeMode({run_mode: o.mode}))} mode</b><br>${o.live_trading_enabled ? "Real exchange orders. Manual entry disabled." : "Real market data, simulated trades."}`);
+  $("updated-text").textContent = ui.failed ? "Cannot reach the bot, retrying…" : `${ui.paused ? "Paused" : "Bot status"} · ${time(o.now)} UTC`;
   $("live-dot").className = "live-dot" + (ui.failed ? " down" : ui.paused ? " paused" : "");
+}
+function healthSummary(o) {
+  const components = Object.values(o.health || {});
+  const critical = components.filter(c => !c.ok && c.critical !== false).length, advice = components.filter(c => !c.ok && c.critical === false).length;
+  return critical ? ["bad", `${critical} system problem${critical === 1 ? "" : "s"}`, "warning-circle"]
+    : advice ? ["warn", `${advice} advisory warning${advice === 1 ? "" : "s"}`, "warning"]
+    : o.health_ok === false || !components.length ? ["info", "Health not yet reported", "clock"] : ["good", "All systems healthy", "pulse"];
 }
 function renderButtons() {
   const light = document.documentElement.dataset.theme === "light";
@@ -543,15 +593,13 @@ function renderButtons() {
 /* ---------- overview ---------- */
 function narrative(o) {
   const sw = o.sweep || {}, pr = sw.progress || {}, parts = []; let tone = "info", ico = "info";
-  if (pr.running) parts.push(`<b>Sweeping Zero Delta now</b>: ${pr.done} of ${pr.total} coins read.`);
-  if (!sw.assets_total && !pr.running) parts.push("The bot has just started and has not finished its first sweep yet.");
-  else if (sw.assets_total) {
-    const zdBad = sw.assets_scanned === 0 || sw.aborted === "auth" || sw.aborted === "rate_limit";
-    if (zdBad) { tone = "bad"; ico = "warning-circle"; parts.push("Zero Delta is not answering, so the bot is <b>not looking for new trades</b>. Open trades are still managed."); }
-    else parts.push(`${pr.running ? "Previous sweep" : "Last sweep"} ${ago(sw.finished_at)}: ${sw.assets_scanned} of ${sw.assets_total} coins, ${fmt(sw.pairs_total, 0)} pairs, ${sw.tradable_pairs} tradable by this bot.`);
-    if (o.open_trades) { tone = tone === "bad" ? tone : "good"; ico = tone === "bad" ? ico : "pulse"; parts.push(`<b>${o.open_trades} trade${o.open_trades === 1 ? " is" : "s are"} open.</b>`); }
-    else if (!zdBad && !sw.passed) { const top = o.top_blockers[0]; parts.push(`<b>No pair passed every check, so the bot is waiting.</b>${top ? ` Most common reason: ${esc(top.plain.toLowerCase())}.` : ""}`); }
-  }
+  if (pr.running) parts.push(pr.total && pr.done >= pr.total ? "<b>Checking the shortlisted routes.</b>"
+    : `<b>Reading Zero Delta:</b> ${pr.done} of ${pr.total} scan targets processed.`);
+  if (o.provider_block) { tone = "bad"; ico = "warning-circle"; parts.push(`<b>New entries blocked:</b> ${esc(plain(o.provider_block))}. Existing trades are still managed.`); }
+  else if (sw.finished_at && sw.assets_total != null) parts.push(`${pr.running ? "Previous sweep" : "Last sweep"} ${ago(sw.finished_at)}: ${sw.assets_scanned} coins read, ${fmt(sw.pairs_total, 0)} pairs, ${sw.tradable_pairs} with supported venues.${sw.partial ? " Partial data." : ""}`);
+  else if (!pr.running) parts.push("No scan has completed yet.");
+  if (o.open_trades) parts.push(`<b>${o.open_trades} unfinished trade record${o.open_trades === 1 ? "" : "s"}.</b>`);
+  if (sw.finished_at && sw.watching) parts.push(`${sw.watching} route${sw.watching === 1 ? " is" : "s are"} being watched.`);
   if (o.kill_switch.emergency_flatten) { tone = "bad"; ico = "lightning"; parts.push("<b>Emergency flatten is on:</b> everything is being closed."); }
   else if (o.kill_switch.pause_new_entries) { tone = "warn"; ico = "prohibit"; parts.push("New entries are paused."); }
   if (o.entry_guards?.profit_gated_block) { tone = "warn"; ico = "prohibit"; parts.push(`Profit-gated entries are blocked: ${esc(plain(o.entry_guards.profit_gated_block))}. Existing positions remain managed.`); }
@@ -567,40 +615,53 @@ function renderOverview() {
   setHTML($("ov-banner"), narrative(o) + (scoped ? "" : `<div class="banner warn" role="status">${icon("warning")}<div><p>The server is still running the previous version. Profit-gated headline and curve await an approved restart. Research and all-groups totals below retain their original scope.</p></div></div>`));
   const kpi = (lbl, ico, v, sub, klass = "", hero = false) => `<div class="kpi ${hero ? "hero" : ""}"><div class="l">${icon(ico)}${lbl}</div><div class="v ${klass}">${v}</div><div class="s">${sub}</div></div>`;
   setHTML($("ov-kpis"), [
-    kpi("Net profit (profit-gated)", "coins", signMoney(s.net_pnl_total), !scoped ? "requires updated server" : s.valuation_complete === false ? "incomplete: an open position has no price" : none ? "no profit-gated trades yet" : `${o.mode === "live" ? "real funds" : "paper money"} · excludes shadow research · open marks before closing costs`, cls(s.net_pnl_total), true),
-    kpi("Funding earned", "arrows-left-right", signMoney(s.funding_total), "the payments this strategy collects", cls(s.funding_total)),
+     kpi("Net profit (profit-gated)", "coins", signMoney(s.net_pnl_total), !scoped ? "requires updated server" : s.valuation_complete === false ? "incomplete: some trade values unavailable" : none ? "no profit-gated trades yet" : `${o.mode === "live" ? "real funds" : "paper money"} · automatic trades only · open marks before closing costs`, cls(s.net_pnl_total), true),
+     kpi("Net funding", "arrows-left-right", signMoney(s.funding_total), "received minus paid · profit-gated", cls(s.funding_total)),
     kpi("Fees paid", "prohibit", s.fees_total == null ? "n/a" : s.fees_total ? "−" + money(s.fees_total) : "$0.00", "entry and exit, both legs", s.fees_total ? "neg" : ""),
-    kpi("Open trades (all groups)", "pulse", `${combined.open_trades}`, `${money(combined.exposure_open_usd, 0) || "$0"} at work · ${combined.closed_trades} closed records`)
+     kpi("Open trades (all records)", "pulse", `${combined.open_trades}`, `${combined.exposure_open_usd == null ? "gross exposure unavailable" : money(combined.exposure_open_usd, 0) + " gross exposure"} · ${combined.closed_trades} closed records`)
   ].join(""));
   const stat = (l, v, klass = "") => `<div class="stat"><div class="l">${l}</div><div class="v ${klass}">${v}</div></div>`, txt = "txt";
   setHTML($("ov-stats"), [
-    stat("Price moves (should stay near zero)", signMoney(s.price_pnl_total), cls(s.price_pnl_total)),
+     stat("Hedge price P&L", signMoney(s.price_pnl_total), cls(s.price_pnl_total)),
     stat("Win rate (profit-gated)", s.win_rate == null ? "no executed closes yet" : `${fmt(s.win_rate * 100, 0)}% · ${s.wins} won, ${s.losses} lost, ${s.breakeven_trades || 0} flat · ${s.no_fill_records || 0} no-fill records excluded`, s.win_rate == null ? txt : ""),
-    stat("Time to enter (average)", s.avg_entry_seconds == null ? "no entry finished yet" : dur(s.avg_entry_seconds), s.avg_entry_seconds == null ? txt : ""),
-    stat("Time held (average)", s.avg_hold_seconds == null ? "no trade held yet" : dur(s.avg_hold_seconds), s.avg_hold_seconds == null ? txt : ""),
-    stat("Shadow research (paper)", research ? signMoney(research.net_pnl_total) : signMoney(combined.shadow_net_pnl), cls(research?.net_pnl_total ?? combined.shadow_net_pnl)),
-    stat(`All groups combined (${o.mode === "live" ? "real funds" : "paper"})`, signMoney(combined.net_pnl_total), cls(combined.net_pnl_total))
+     stat("Time to enter (average, finished)", s.avg_entry_seconds == null ? "no entry finished yet" : dur(s.avg_entry_seconds), s.avg_entry_seconds == null ? txt : ""),
+     stat("Time held (average, finished)", s.avg_hold_seconds == null ? "no hold finished yet" : dur(s.avg_hold_seconds), s.avg_hold_seconds == null ? txt : ""),
+     stat("Shadow research (paper)", o.mode === "live" ? "not part of live results" : signMoney(research ? research.net_pnl_total : combined.shadow_net_pnl), cls(research?.net_pnl_total)),
+     stat(`All groups (${o.mode === "live" ? "live" : "paper"})`, signMoney(p.mode_summary ? p.mode_summary.net_pnl_total : p.included_modes ? null : combined.net_pnl_total), cls(p.mode_summary?.net_pnl_total))
   ].join(""));
-  const last = curve.length ? curve[curve.length - 1].pnl : null;
+   const last = curve.at(-1);
   if (curve.length < 2) { setHTML($("ov-chart"), `<div class="chart-cap"><span>Profit-gated trades so far</span><b class="${cls(s.net_pnl_total)}">${signMoney(s.net_pnl_total)}</b></div>`
     + empty(s.open_trades ? "The curve starts when the first trade closes. Until then, each open trade's own profit chart is on its Charts tab." : "The curve starts when the first trade has a result.", "chart-line-up")); }
   else setHTML($("ov-chart"), timeChart([{name: "Profit-gated net profit", color: "var(--accent)", fill: true, points: curve.map(a => ({t: new Date(a.at).getTime(), v: a.pnl}))}],
     {label: "Cumulative net profit over time", fmt: (v, sp) => signMoney(v, sp < 5 ? 2 : 0), lines: [{at: 0, color: "var(--axis)", label: "break-even"}], w: slotWidth("main"),
-     current: last == null ? null : ["Now", signMoney(last), cls(last)], empty: "The line starts when the first trade has a result."}));
-  const open = (data.trades || []).filter(t => !["CLOSED", "REJECTED"].includes(t.state));
+      current: last ? [last.live ? "Latest valuation" : "Last recorded close", signMoney(last.pnl), cls(last.pnl)] : null, empty: "The line starts when the first trade has a result."}));
+   const open = (data.trades || []).filter(isOpen);
   setHTML($("ov-open"), open.length ? `<ul class="list">${open.map(t => { const m = t.money;
-    return `<li><span>${stateChip(t.state)}</span><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}" style="text-decoration:none;color:inherit"><span class="t">${esc(t.asset)}</span> <span class="muted">${esc(t.id)}</span><div class="d">${esc(t.long)} → ${esc(t.short)} · slices ${esc(t.entry_slices || "")}${t.shadow ? " · shadow research" : ""}</div></a>
+     return `<li><span>${stateChip(t.state)}</span><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}" style="text-decoration:none;color:inherit"><span class="t">${esc(t.asset)}</span> <span class="muted">${esc(t.id)}</span><div class="d">${esc(t.long)} → ${esc(t.short)} · slices ${esc(t.entry_slices || "")}${t.shadow ? " · shadow research" : t.manual ? " · manual paper" : ""}</div></a>
       <span class="num ${cls(m.net)}" style="text-align:right">${signMoney(m.net)}<div class="d">${m.status === "unavailable" ? "price unavailable" : m.status === "last_known_prices" ? "last-known price" : "so far"}</div></span></li>`; }).join("")}</ul>`
-    : empty("No open trades. The bot opens one only when a selected pair passes every live check.", "hourglass"));
-  const sel = data.selection || {}, tr = sel.tradable || [];
-  setHTML($("ov-picks"), tr.length ? `<ul class="list">${tr.map(r => `<li><span class="chip outline num">#${r.rank}</span><span><span class="t">${esc(r.asset)}</span> <span class="muted">${esc(r.long)} → ${esc(r.short)}</span><div class="d">7-day ${pct(r.score_apr)} APR · now ${pct(r.now_apr)}</div></span>${fwdChip(r.forward)}</li>`).join("")}</ul>`
-    : empty("No selection yet: it appears after the first sweep.", "target"));
+     : data.trades ? empty("No open trades. The bot opens one only when an eligible pair passes its entry checks.", "hourglass") : skeleton(2));
+   renderTopRoutes("ov-picks", data.entries);
   const al = groupAlerts((data.alerts || []).filter(a => a.severity !== "info")).slice(0, 5);
   setHTML($("ov-alerts"), al.length ? al.map(alertRow).join("") : empty("Nothing needs attention right now.", "check-circle"));
 }
 const fwdChip = f => { const st = f?.status || "pending";
-  const map = {ENTERING: ["info", "Entering"], HEDGED_OPEN: ["good", "Holding"], shadow: ["warn", "Shadow trial"], paper: ["good", "Paper trade"], waiting: ["warn", "Waiting"], set_aside: ["", "Set aside 24 h"], active: ["info", "Already trading"], unavailable: ["", "Not tradable"], pending: ["", "Pending"]};
+  const map = {ENTERING: ["info", "Entering"], HEDGED_OPEN: ["good", "Holding"], shadow: ["warn", "Shadow trial"], paper: ["good", "Paper trade"], live: ["good", "Live trade"], waiting: ["warn", "Waiting"], set_aside: ["", "Set aside 24 h"], active: ["info", "Already trading"], unavailable: ["", "Not tradable"], pending: ["", "Pending"]};
   const [c, t] = map[st] || ["", st]; const why = f?.entry_wait || f?.reason; return `<span class="chip ${c}" title="${esc(why ? plainList(why).join(", ") : "")}">${esc(t)}</span>`; };
+function renderTopRoutes(id, entry) {
+  const target = $(id);
+  if (!entry) { setHTML(target, skeleton(3)); return; }
+  const top = entry.top || [];
+  if (!top.length) {
+    setHTML(target, empty(entry.provider_block ? "New entries are blocked by provider data."
+      : entry.at ? "No routes meet the screening rules for this scan." : "Waiting for entry routes from a fresh scan.", "target"));
+    return;
+  }
+  setHTML(target, `<ul class="list">${top.map((r, i) => `<li><span class="chip outline num">#${i + 1}</span>
+    <span><b>${esc(r.asset)}</b> <span class="muted">${esc(r.long)} → ${esc(r.short)}</span>
+      <span class="sub">7-day ${metricName(entry.metric)}: ${pct(r.score_apr, 2)} APR</span></span>
+    ${r.check?.outcome ? outChip(r.check.outcome) : fwdChip(r.forward)}</li>`).join("")}</ul>
+    <p class="note">${dated(entry.at, "Ranked from scan at")}. Same coin can appear more than once. Ranking is not entry approval.</p>`);
+}
 /* the same alert repeating (kind + trade) becomes one row with a count: newest first */
 function groupAlerts(list) {
   const out = [], seen = new Map();
@@ -617,36 +678,33 @@ const alertRow = a => `<div class="alert-row ${esc(a.severity)}">${icon(a.severi
 /* ---------- trades ---------- */
 function renderTrades() {
   const all = data.trades; if (!all) { setHTML($("tr-table"), skeleton(4)); return; }
-  const isOpen = t => !["CLOSED", "REJECTED"].includes(t.state);
-  const f = ui.tradeFilter, list = all.filter(t => f === "all" || (f === "open" ? isOpen(t) : !isOpen(t)));
-  setHTML($("tr-filter"), [["all", `All (${all.length})`], ["open", `Open (${all.filter(isOpen).length})`], ["closed", `Closed (${all.filter(t => !isOpen(t)).length})`]]
+  const f = ui.tradeFilter, groups = {all: () => true, open: isOpen, closed: t => t.state === "CLOSED",
+    skipped: t => !isOpen(t) && t.state !== "CLOSED"};
+  const list = all.filter(groups[f]);
+  setHTML($("tr-filter"), [["all", "All"], ["open", "Open"], ["closed", "Closed"], ["skipped", "Not opened"]].map(([k, l]) => [k, `${l} (${all.filter(groups[k]).length})`])
     .map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${f === k}">${t}</button>`).join(""));
   setHTML($("tr-table"), list.length ? table([["Trade"], ["Pair (long → short)"], ["State"], ["Entered"], ["Time to enter", "num"], ["Held", "num"], ["Funding", "num"], ["Fees", "num"], ["Net profit", "num"], ["Return", "num"], ["Ended because"]],
     list.map(t => { const m = t.money, tm = t.timing;
-      return `<tr class="clickable" data-href="#/trades/${encodeURIComponent(t.id)}"><td><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}">${esc(t.asset)}</a><span class="sub">${esc(t.id)} · ${t.shadow ? `<span class="tag warn">shadow</span>` : `<span class="tag info">gated</span>`}</span></td>
+       return `<tr class="clickable" data-href="#/trades/${encodeURIComponent(t.id)}"><td><a class="rowlink" href="#/trades/${encodeURIComponent(t.id)}">${esc(t.asset)}</a><span class="sub">${esc(t.id)} · ${tradeMode(t)} · ${t.shadow ? `<span class="tag warn">Shadow</span>` : `<span class="tag info">${t.manual ? "Manual" : "Gated"}</span>`}</span></td>
         <td>${esc(t.long)} → ${esc(t.short)}</td><td>${stateChip(t.state)}</td><td class="muted nowrap">${dt(tm.entry_started_at)}</td>
-        <td class="num">${dur(tm.entry_seconds)}${tm.entry_done ? "" : " …"}</td><td class="num">${dur(tm.hold_seconds)}</td>
-        <td class="num ${cls(m.funding)}">${signMoney(m.funding)}</td><td class="num">${m.fees == null ? "n/a" : "−" + (money(m.fees) || "$0.00")}</td>
+        <td class="num">${dur(tm.entry_seconds)}${tm.entry_in_progress ? " …" : ""}</td><td class="num">${dur(tm.hold_seconds)}</td>
+        <td class="num ${cls(m.funding)}">${signMoney(m.funding)}</td><td class="num">${m.fees == null ? "n/a" : money(-m.fees)}</td>
          <td class="num ${cls(m.net)}"><b>${signMoney(m.net)}</b>${m.status === "funding_pending" ? '<span class="sub">late funding reconciliation pending</span>' : m.live ? `<span class="sub">${m.status === "unavailable" ? "price unavailable" : m.status === "last_known_prices" ? "last-known price" : "so far"}</span>` : ""}</td>
-        <td class="num ${cls(t.return_pct)}">${t.return_pct == null ? "n/a" : fmt(t.return_pct, 2) + "%"}</td><td class="muted">${esc(t.exit_reason || "—")}</td></tr>`; }))
-    : empty(all.length ? "No trades match this filter." : "No trades yet. The bot opens one only when a selected pair passes every live check.", "arrows-left-right"));
+        <td class="num ${cls(t.return_pct)}" title="Net P&L divided by the larger leg's filled entry notional">${pct(t.return_pct, 2)}</td><td class="muted">${esc(t.exit_reason ? human(t.exit_reason) : "—")}</td></tr>`; }))
+    : empty(all.length ? "No trades match this filter." : "No trades yet. The bot opens one only when an eligible pair passes its entry checks.", "arrows-left-right"));
   $("tr-count").textContent = `${list.length} shown`;
-  const per = (data.perf || {}).per_trade || [];
+  const ids = new Set(list.map(t => t.id));
+  const per = ((data.perf || {}).per_trade || []).filter(r => ids.has(r.id)).slice(-12).reverse();
   const max = Math.max(0.0001, ...per.flatMap(r => [Math.abs(r.funding), Math.abs(r.price), Math.abs(r.fees), Math.abs(r.net)]));
   setHTML($("tr-breakdown"), per.length ? table([["Trade"], ["Funding", "num"], [""], ["Price moves", "num"], [""], ["Fees", "num"], [""], ["Net", "num"], [""]],
-    per.slice(-12).reverse().map(r => `<tr><td><a class="rowlink" href="#/trades/${encodeURIComponent(r.id)}">${esc(r.asset)}</a><span class="sub">${esc(r.id)}${r.live ? " · open" : ""}</span></td>
+     per.map(r => `<tr><td><a class="rowlink" href="#/trades/${encodeURIComponent(r.id)}">${esc(r.asset)}</a><span class="sub">${esc(r.id)} · ${tradeMode(r)}${r.shadow ? " · shadow" : r.manual ? " · Manual" : ""}${r.live ? " · open" : ""}</span></td>
       <td class="num ${cls(r.funding)}">${signMoney(r.funding)}</td><td>${divBar(r.funding, max)}</td><td class="num ${cls(r.price)}">${signMoney(r.price)}</td><td>${divBar(r.price, max)}</td>
-      <td class="num neg">−${money(r.fees) || "$0.00"}</td><td>${divBar(-r.fees, max)}</td><td class="num ${cls(r.net)}"><b>${signMoney(r.net)}</b></td><td>${divBar(r.net, max)}</td></tr>`))
-    + `<p class="note">Bars share one scale; green adds to profit, red takes from it. Funding is what the strategy is paid for; price moves should stay near zero while the hedge is balanced.</p>`
-    : empty("Bars appear as soon as a trade has a result.", "chart-bar"));
+      <td class="num ${cls(-r.fees)}">${r.fees == null ? "n/a" : money(-r.fees)}</td><td>${divBar(-r.fees, max)}</td><td class="num ${cls(r.net)}"><b>${signMoney(r.net)}</b></td><td>${divBar(r.net, max)}</td></tr>`))
+    + `<p class="note">Latest ${per.length} matching priced trade${per.length === 1 ? "" : "s"}. All bars share one scale.</p>`
+    : data.perf ? empty("No priced results match this view.", "chart-bar") : skeleton(3));
 }
 
 /* ---------- one trade ---------- */
-async function loadDetail() {
-  const id = ui.tradeId; if (!id) return;
-  try { const d = await get("/api/trades/" + encodeURIComponent(id)); if (ui.tradeId === id) { detail = d; detailFor = id; render(); } }
-  catch (e) { if (ui.tradeId === id) { detail = {error: e.message}; detailFor = id; render(); } }
-}
 const TABS = [["summary", "Summary"], ["charts", "Charts"], ["why", "Why it opened"], ["activity", "Activity"]];
 function renderTrade() {
   $("tr-back").innerHTML = `${icon("arrow-left")}All trades`;
@@ -656,38 +714,42 @@ function renderTrade() {
   const mm = d.money, tm = d.timing;
   setHTML($("td-head"), `<div class="view-head"><div><h1 id="h-trade" tabindex="-1">${esc(d.asset)} <span class="muted" style="font-weight:500">${esc(d.id)}</span></h1>
     <p>Long <b>${esc(d.long)}</b> → short <b>${esc(d.short)}</b> · ${money(d.target_per_leg_usd, 0)} per side at ${esc(d.leverage)}x</p></div>
-    <div class="status">${stateChip(d.state)}${d.shadow ? `<span class="chip warn">${icon("magnifying-glass")}Shadow research</span>` : `<span class="chip info">${icon("shield-check")}Gated paper trade</span>`}</div></div>`);
-  const filled = d.slices.filter(s => s.phase === "entry").length, planned = d.entry_plan ? d.entry_plan.slices : filled;
-  const lines = [["Funding earned", mm.funding], ["Price moves of the two legs", mm.price], ["Fees paid", mm.fees == null ? null : -mm.fees]];
+     <div class="status">${stateChip(d.state)}${d.shadow ? `<span class="chip warn">${icon("magnifying-glass")}Shadow research</span>` : `<span class="chip info">${icon("shield-check")}${d.manual ? "Manual paper" : `${tradeMode(d)} · profit-gated`}</span>`}</div></div>`);
+  const entry = d.entry_progress || {}, processed = entry.processed ?? d.slices.filter(s => s.phase === "entry").length,
+    filled = entry.filled ?? d.slices.filter(s => s.phase === "entry" && s.status === "FILLED").length,
+    planned = entry.planned ?? d.entry_plan?.slices;
+  const lines = [["Net funding", mm.funding], ["Price moves of the two legs", mm.price], ["Fees paid", mm.fees == null ? null : -mm.fees]];
   setHTML($("td-hero"), `<div class="hero-row">
-    <div class="card"><div class="muted" style="font-size:.84rem">${mm.live ? "Profit so far (if closed now, before closing costs)" : "Final net profit"}</div>
+    <div class="card"><div class="muted" style="font-size:.84rem">${mm.live ? "Marked P&L before closing costs" : mm.status === "funding_pending" ? "Booked net P&L · funding reconciliation pending" : "Final recorded net P&L"}</div>
       <div class="big ${cls(mm.net)}" style="margin:8px 0">${signMoney(mm.net)}</div>
       ${mm.live ? `<p class="note">After estimated immediate closing costs: <b class="${cls(mm.net_after_estimated_exit_costs)}">${signMoney(mm.net_after_estimated_exit_costs)}</b>. ${mm.estimated_exit_costs == null ? "Fresh executable exit depth or fees unavailable." : `Estimated closing cost ${money(mm.estimated_exit_costs)}; not a guaranteed fill.`}</p>` : ""}
       ${mm.note ? `<div class="chip warn" style="white-space:normal">${icon("warning")}${esc(mm.note)}</div>` : `<div class="muted" style="font-size:.84rem">Slippage estimate ${money(mm.slippage) || "$0.00"} is already inside the price line.</div>`}</div>
     <div class="card"><h2 style="margin-bottom:6px">Profit breakdown</h2><div class="lines">${lines.map(([k, v]) => `<div class="line"><span class="muted">${k}</span><span class="num ${cls(v)}">${signMoney(v)}</span></div>`).join("")}
       <div class="line total"><span>Net profit</span><span class="num ${cls(mm.net)}">${signMoney(mm.net)}</span></div></div></div>
-    <div class="card"><h2 style="margin-bottom:10px">Entry progress</h2><div class="chart-cap"><span>${filled} of ${planned} slices on each leg</span><b>${planned ? Math.round(filled / planned * 100) : 0}%</b></div>
-      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${planned}" aria-valuenow="${filled}" aria-label="Entry slices filled"><i style="width:${planned ? Math.min(100, filled / planned * 100) : 0}%"></i></div>
-      <dl class="kv mt">${d.entry_stopped ? `<dt>Entry ended early</dt><dd>${esc(ENTRY_STOP[d.entry_stopped.reason] || d.entry_stopped.reason)}, kept ${d.entry_stopped.slices_done} of ${planned}</dd>` : ""}<dt>Opened</dt><dd>${dt(d.opened_at)}</dd><dt>Slice size</dt><dd>${d.entry_plan?.slice_qty?.[0] ?? "n/a"} ${esc(d.asset)} ≈ ${money(d.entry_plan ? d.entry_plan.child : null)}</dd><dt>Time in trade</dt><dd>${dur((tm.entry_seconds || 0) + (tm.hold_seconds || 0) + (tm.exit_seconds || 0))}</dd></dl></div></div>`);
+    <div class="card"><h2 style="margin-bottom:10px">Entry progress</h2><div class="chart-cap"><span>${filled} fully filled · ${processed} processed${planned == null ? "" : ` of ${planned} planned`}</span></div>
+      ${planned > 0 ? `<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${planned}" aria-valuenow="${Math.min(planned, filled)}" aria-label="Paired entry slices fully filled"><i style="width:${Math.min(100, filled / planned * 100)}%"></i></div>` : ""}
+       <dl class="kv mt">${d.entry_stopped ? `<dt>Entry ended early</dt><dd>${esc(ENTRY_STOP[d.entry_stopped.reason] || human(d.entry_stopped.reason))} · ${d.entry_stopped.slices_done} slices processed</dd>` : ""}<dt>Entry started (UTC)</dt><dd>${dt(tm.entry_started_at)}</dd><dt>First planned slice</dt><dd>${esc(d.entry_plan?.slice_qty?.[0] ?? "n/a")} ${esc(d.asset)} · average plan ${money(d.entry_plan?.child)} per slice</dd><dt>Time in trade</dt><dd>${dur(tm.total_seconds)}</dd></dl></div></div>`);
   setHTML($("td-tabs"), TABS.map(([k, t]) => `<button type="button" role="tab" id="tab-${k}" aria-selected="${ui.tab === k}" aria-controls="td-panel" tabindex="${ui.tab === k ? 0 : -1}" data-tab="${k}">${t}</button>`).join(""));
   $("td-panel").setAttribute("aria-labelledby", "tab-" + ui.tab);
   setHTML($("td-panel"), ui.tab === "charts" ? tradeCharts(d) : ui.tab === "why" ? entryReason(d) : ui.tab === "activity" ? tradeActivity(d) : tradeSummary(d));
 }
 function tradeSummary(d) {
-  const tm = d.timing, tot = Math.max(1, (tm.entry_seconds || 0) + (tm.hold_seconds || 0) + (tm.exit_seconds || 0)), pr = d.prices, px = x => x ? `$${fmt(x.avg_price, x.avg_price < 10 ? 5 : 2)}` : "n/a";
+  const tm = d.timing, tot = Math.max(1, (tm.entry_seconds || 0) + (tm.hold_seconds || 0) + (tm.exit_seconds || 0)), pr = d.prices, px = x => x ? money(x.avg_price, priceDigits(x.avg_price)) : "n/a";
+  const funding = d.funding_totals || {};
   const seg = (k, l, s) => s ? `<div class="${k}" style="width:${Math.max(4, s / tot * 100)}%" title="${l}: ${dur(s)}">${s / tot > 0.14 ? l : ""}</div>` : "";
   return `<div class="grid cols-2"><div class="card"><h2>Timing</h2>
       <div class="phases" aria-hidden="true">${seg("ph-entry", "Entering", tm.entry_seconds)}${seg("ph-hold", "Holding", tm.hold_seconds)}${seg("ph-exit", "Exiting", tm.exit_seconds)}</div>
-      <div class="phase-legend"><div>Entering<b>${dur(tm.entry_seconds)}</b>${dt(tm.entry_started_at)} → ${tm.hedged_at ? dt(tm.hedged_at) : "…"}</div>
+       <div class="phase-legend"><div>Entering<b>${dur(tm.entry_seconds)}</b>${dt(tm.entry_started_at)}${tm.entry_ended_at ? " → " + dt(tm.entry_ended_at) : tm.entry_in_progress ? " → …" : ""}</div>
         <div>Holding<b>${dur(tm.hold_seconds)}</b>${tm.hedged_at ? "since " + dt(tm.hedged_at) : "not yet"}</div>
         <div>Exiting<b>${dur(tm.exit_seconds)}</b>${tm.exit_started_at ? dt(tm.exit_started_at) + (tm.closed_at ? " → " + dt(tm.closed_at) : "") : "not yet"}</div></div>
-      ${d.exit ? `<p class="note">Closed by the ${esc(d.exit.mode)} exit: ${esc(d.exit.reason)}.</p>` : ""}</div>
+       ${d.exit ? `<p class="note">${d.is_open ? "Closing" : "Closed"} by the ${esc(d.exit.mode)} exit: ${esc(human(d.exit.reason))}.</p>` : ""}<p class="note">Times in UTC.</p></div>
     <div class="card"><h2 style="margin-bottom:12px">Prices</h2><dl class="kv"><dt>Long bought at (average)</dt><dd>${px(pr.long_entry)}</dd><dt>Short sold at (average)</dt><dd>${px(pr.short_entry)}</dd>
-      <dt>Long closed at</dt><dd>${px(pr.long_exit)}</dd><dt>Short closed at</dt><dd>${px(pr.short_exit)}</dd><dt>Largest hedge imbalance</dt><dd>${money((data.trades || []).find(t => t.id === d.id)?.max_delta_imbalance_usd ?? null) || "$0.00"}</dd></dl></div></div>
-    <div class="card mt"><div class="card-head"><h2>Funding payments</h2><span class="muted" style="font-size:.8rem">${d.funding.length} settlement${d.funding.length === 1 ? "" : "s"} · total ${signMoney(d.funding.reduce((a, f) => a + (f.payment_usd || 0), 0), 4)}</span></div>
+       <dt>Long reductions (average)</dt><dd>${px(pr.long_exit)}</dd><dt>Short reductions (average)</dt><dd>${px(pr.short_exit)}</dd><dt>Largest hedge imbalance</dt><dd>${money(d.max_delta_imbalance_usd)}</dd></dl></div></div>
+     <div class="card mt"><div class="card-head"><h2>Funding payments</h2><span class="muted" style="font-size:.8rem">${funding.recorded ?? 0} recorded${funding.unknown ? ` · ${funding.unknown} unavailable` : ""} · net ${signMoney(funding.net_usd, 4)}</span></div>
       <p class="note">${d.economics?.funding_basis === "simulated_cashflows_not_exchange_account_payments" ? "Simulated paper cashflows, not verified exchange-account payments. Funding estimates can differ from final settled rates." : "Payments read from the venue account."}</p>
-      ${d.funding.length ? table([["Settled"], ["Exchange"], ["Leg"], ["Payment", "num"]], d.funding.slice().reverse().map(f => { const leg = venue(f.venue) === venue(d.long) || d.long.toLowerCase().startsWith(venue(f.venue).toLowerCase()) ? "long" : "short";
-        return `<tr><td class="muted nowrap">${dt(f.at)}</td><td>${esc(venue(f.venue))}</td><td class="muted">${leg}</td><td class="num ${cls(f.payment_usd)}">${signMoney(f.payment_usd, 4)}</td></tr>`; }), {tall: true}) : empty("No funding settled yet. Exchanges pay every 1 to 8 hours.", "clock")}</div>`;
+       ${d.funding.length ? table([["Settlement (UTC)"], ["Exchange"], ["Leg"], ["Payment", "num"]], d.funding.slice().reverse().map(f => {
+         const label = f.leg === "long" ? d.long : f.leg === "short" ? d.short : venue(f.venue);
+         return `<tr><td class="muted nowrap">${dt(f.at)}</td><td>${esc(label)}</td><td class="muted">${esc(f.leg || "unknown")}</td><td class="num ${cls(f.payment_usd)}">${signMoney(f.payment_usd, 4)}</td></tr>`; }), {tall: true}) : empty("No recorded funding payments.", "clock")}</div>`;
 }
 function tradeCharts(d) {
   const tp = (arr, tk, vk) => arr.filter(a => a[vk] != null).map(a => ({t: new Date(a[tk]).getTime(), v: a[vk]}));
@@ -697,16 +759,16 @@ function tradeCharts(d) {
   const shortR = tp(d.equity.map(e => ({at: e.at, v: e.short_ratio == null ? null : e.short_ratio * 100})), "at", "v");
   const minR = Math.min(...[lastOf(longR), lastOf(shortR)].filter(v => v != null));
   return `<div class="grid cols-2">
-    <div class="card"><h2 style="margin-bottom:8px">Net profit over time</h2>${timeChart([{name: "Net profit", color: "var(--accent)", fill: true, points: pnl}],
-      {w: slotWidth("half"), label: "Net profit of this trade over time", fmt: (v, s) => signMoney(v, s < 5 ? 2 : 0), lines: [{at: 0, color: "var(--axis)", label: "break-even"}], current: lastOf(pnl) == null ? null : ["Now", signMoney(lastOf(pnl)), cls(lastOf(pnl))], empty: "Waiting for the first readings."})}</div>
-    <div class="card"><h2 style="margin-bottom:8px">Funding collected</h2>${timeChart([{name: "Funding", color: "var(--pos-fill)", fill: true, points: fund}],
-      {w: slotWidth("half"), label: "Funding collected over time", min: 0, fmt: (v, s) => "$" + fmt(v, s < 5 ? 3 : 0), current: lastOf(fund) == null ? null : ["So far", signMoney(lastOf(fund), 4), "pos"], empty: "No funding settled yet. Venues pay every 1 to 8 hours."})}</div>
+     <div class="card"><h2 style="margin-bottom:8px">Sampled account P&L</h2>${timeChart([{name: "Equity change", color: "var(--accent)", fill: true, points: pnl}],
+       {w: slotWidth("half"), label: "Recorded change in account equity over time", fmt: (v, s) => signMoney(v, s < 5 ? 2 : 0), lines: [{at: 0, color: "var(--axis)", label: "break-even"}], current: lastOf(pnl) == null ? null : ["Last sample", signMoney(lastOf(pnl)), cls(lastOf(pnl))], empty: "No complete account readings yet."})}</div>
+     <div class="card"><h2 style="margin-bottom:8px">Net funding payments</h2>${timeChart([{name: "Net funding", color: "var(--info-fill)", fill: true, points: fund}],
+       {w: slotWidth("half"), label: "Cumulative recorded net funding, received minus paid", fmt: (v, s) => money(v, s < 5 ? 3 : 0), lines: [{at: 0, color: "var(--axis)", label: "zero"}], current: lastOf(fund) == null ? null : ["Recorded net", signMoney(lastOf(fund), 4), cls(lastOf(fund))], empty: "No recorded funding payments."})}</div>
     <div class="card"><h2 style="margin-bottom:8px">Account balance vs start (safety)</h2>${timeChart([{name: "Long account", color: "var(--info-fill)", points: longR}, {name: "Short account", color: "var(--warn-fill)", points: shortR}],
-      {w: slotWidth("half"), label: "Each account's balance versus its starting balance", min: 0, fmt: v => fmt(v, 0) + "%", current: isFinite(minR) ? ["Lowest side now", fmt(minR, 1) + "%", minR <= 30 ? "neg" : ""] : null,
-       lines: [{at: 100, color: "var(--axis)", label: "start"}, {at: 30, color: "var(--warn-fill)", label: "30%: 3-hour exit"}, {at: 10, color: "var(--neg-fill)", label: "10%: 1-minute exit"}]})}</div>
+       {w: slotWidth("half"), label: "Recorded account equity versus its entry baseline", fmt: v => fmt(v, 0) + "%", current: isFinite(minR) ? ["Lowest last reading", fmt(minR, 1) + "%"] : null,
+         lines: [{at: 100, color: "var(--axis)", label: "start"}, ...[["controlled_exit_ratio", "controlled exit ≤", "var(--warn-fill)"], ["emergency_exit_ratio", "emergency exit <", "var(--neg-fill)"]].filter(([key]) => d.safety?.[key] != null).map(([key, label, color]) => ({at: d.safety[key] * 100, color, label: `${label} ${pct(d.safety[key] * 100, 0)}`}))]})}</div>
     <div class="card"><h2 style="margin-bottom:8px">Long vs short exposure</h2>${timeChart([{name: "Long minus short", color: "var(--info-fill)", points: expo}],
       {w: slotWidth("half"), label: "Net exposure, long minus short, in dollars", fmt: (v, s) => (v < 0 ? "−$" : "$") + fmt(Math.abs(v), s < 5 ? 2 : 0), lines: [{at: 0, color: "var(--axis)", label: "balanced"}],
-       current: lastOf(expo) == null ? null : ["Now (should stay near zero)", (lastOf(expo) < 0 ? "−$" : "$") + fmt(Math.abs(lastOf(expo)), 2)]})}</div></div>`;
+        current: lastOf(expo) == null ? null : ["Last sample", signMoney(lastOf(expo))]})}</div></div>`;
 }
 function groupRisk(events) {
   const out = [];
@@ -719,8 +781,8 @@ function tradeActivity(d) {
   const risk = groupRisk(d.risk_events);
   return `<div class="grid cols-2"><div class="card"><h2 style="margin-bottom:8px">State changes</h2>${tl.length ? `<ul class="tl">${tl.map(t => `<li><span class="muted num">${hm(t.at)}</span><span>${t.kind === "state_transition" ? `${stateChip(t.detail.to)} <span class="muted">${esc(human(String(t.detail.reason || "").replaceAll(",", ", ")))}</span>` : "Trade created"}</span></li>`).join("")}</ul>` : empty("No state changes recorded.")}</div>
     <div class="card"><h2 style="margin-bottom:8px">Risk events</h2><p class="card-sub" style="margin:0 0 8px">Repeats in a row are grouped.</p>${risk.length ? `<ul class="tl">${risk.map(r => `<li><span class="muted num">${hm(r.first)}</span><span><b>${esc(RISK[r.action] || r.action)}</b>${r.n > 1 ? ` <span class="tag">×${r.n} until ${hm(r.last)}</span>` : ""}<br><span class="muted">${r.reasons.map(x => esc(plain(x))).join(", ")}</span></span></li>`).join("")}</ul>` : empty("No risk events: nothing interrupted this trade.", "shield-check")}</div></div>
-    <div class="card mt"><div class="card-head"><h2>Orders (${d.orders.length})</h2><span class="muted" style="font-size:.8rem">both legs of each slice are sent together</span></div>${d.orders.length ? table([["Time"], ["Leg"], ["Side"], ["Size", "num"], ["Price", "num"], ["Fee", "num"], ["Status"]],
-      d.orders.slice().reverse().map(o => `<tr><td class="muted num">${time(o.at)}</td><td>${esc(o.leg)}${o.reduce_only ? ` <span class="tag">close</span>` : ""}</td><td>${esc(o.side)}</td><td class="num">${fmt(o.qty, 4)}</td><td class="num">${fmt(o.price, o.price < 10 ? 5 : 2)}</td><td class="num">${money(o.fee_usd, 4) || "$0.0000"}</td><td>${esc(o.status)}</td></tr>`), {tall: true}) : empty("No orders yet.")}</div>`;
+    <div class="card mt"><div class="card-head"><h2>Recorded orders (${d.orders.length})</h2><span class="muted" style="font-size:.8rem">fill time if available, otherwise record update time</span></div>${d.orders.length ? table([["Time (UTC)"], ["Leg"], ["Side"], ["Filled size", "num"], ["Average price", "num"], ["Fee", "num"], ["Status"]],
+       d.orders.slice().reverse().map(o => `<tr><td class="muted num">${dt(o.at)}<span class="sub">${esc(o.time_kind || "")}</span></td><td>${esc(o.leg)}${o.reduce_only ? ` <span class="tag">reduce</span>` : ""}</td><td>${esc(o.side)}</td><td class="num">${fmt(o.qty, 4)}</td><td class="num">${fmt(o.price, priceDigits(o.price))}</td><td class="num">${money(o.fee_usd, 4)}</td><td>${esc(o.status)}</td></tr>`), {tall: true}) : empty("No orders recorded.")}</div>`;
 }
 function entryReason(d) {
   const decision = d.decision || {}, checks = decision.checks || [], m = decision.metrics || {}, s = d.entry_snapshot || {};
@@ -733,42 +795,44 @@ function entryReason(d) {
   let reason = "The original entry checks were not saved, so the exact admission reason is unavailable.";
   if (checks.length) {
     if (d.shadow) reason = "Opened as a shadow research trial to observe this pair with simulated money. " + (waived.length ? `The normal requirement for ${waived.map(label).join(", ").toLowerCase()} was not met and was treated as a research-only override. ` : "Shadow mode can bypass the normal net-edge and portfolio gates. ") + (blocked.length ? "Some saved checks did not pass; see the full list below." : "Every other recorded entry check passed.");
-    else reason = blocked.length || waived.length ? "Opened as a gated paper trade; see the full list of checks below for exceptions." : "Opened as a gated paper trade because every recorded entry check passed.";
+    else if (d.manual) reason = `An operator requested immediate paper entry from ${m.manual_source === "telegram" ? "Telegram" : "Market"}. The checks below passed before the attempt.`;
+    else reason = blocked.length || waived.length ? "Opened as a profit-gated trade; see the full list of recorded checks below." : "Opened as a profit-gated trade because every recorded entry check passed.";
   }
   const kv = (l, v) => `<dt>${l}</dt><dd>${v}</dd>`, netRate = m.net_funding_per_hour == null ? null : Number(m.net_funding_per_hour);
   const req = s.min_expected_net_edge_bps == null ? checks.find(c => c.name === "expected_net_edge")?.limit : `≥ ${fmt(s.min_expected_net_edge_bps, 2)} bps`;
   const funding = (s.funding || []).map(f => { const effect = f.rate_pct == null ? "" : Number(f.rate_pct) === 0 ? "no payment" : (f.leg === "long") === (Number(f.rate_pct) > 0) ? "pays" : "receives";
-    return kv(`${f.leg === "long" ? "Long" : "Short"} on ${esc(f.venue)}`, f.rate_pct == null ? "not recorded" : `${Number(f.rate_pct) > 0 ? "+" : ""}${fmt(f.rate_pct, 4)}% / ${fmt(f.interval_hours, 0)} h · ${effect}`); }).join("");
+        return kv(`${f.leg === "long" ? "Long" : "Short"} on ${esc(f.venue)}`, f.rate_pct == null ? "not recorded" : `${Number(f.rate_pct) > 0 ? "+" : ""}${fmt(f.rate_pct, 4)}% / ${fmt(f.interval_hours, 0)} h · ${effect}${f.as_of ? `<span class="sub">${dt(f.as_of)} UTC</span>` : ""}`); }).join("");
   const a14 = s.average_funding_14d;
   const a14rows = (a14?.legs || []).map(f => kv(`${f.leg === "long" ? "Long" : "Short"} on ${esc(f.venue)}`, f.mean_rate_per_hour_pct == null ? "not available" : `${fmt(f.mean_rate_per_hour_pct, 6)}% / h · ${fmt(f.mean_apr_pct, 2)}% APR`)).join("");
   const crossChecked = ["long", "short"].every(r => checks.some(c => c.name === r + "_funding_rate_matches" && c.passed));
   return `<div class="grid cols-2"><div class="card"><h2 style="margin-bottom:10px">Why this trade opened</h2>
-      <span class="chip ${d.shadow ? "warn" : "info"}">${icon(d.shadow ? "magnifying-glass" : "shield-check")}${d.shadow ? (waived.some(c => c.name === "expected_net_edge") ? "Shadow research · profitability gate bypassed" : "Shadow research trial") : "Gated paper trade"}</span>
-      <p style="margin:12px 0;font-size:.92rem">${esc(reason)}</p><p class="note" style="margin:0 0 12px">Recorded at admission (${dt(d.opened_at)}). These are entry-time values, not current rates.</p>
+        <span class="chip ${d.shadow ? "warn" : "info"}">${icon(d.shadow ? "magnifying-glass" : "shield-check")}${d.shadow ? (waived.some(c => c.name === "expected_net_edge") ? "Shadow research · profitability gate bypassed" : "Shadow research trial") : d.manual ? "Manual paper" : `${tradeMode(d)} · profit-gated`}</span>
+       <p style="margin:12px 0;font-size:.92rem">${esc(reason)}</p><p class="note" style="margin:0 0 12px">Recorded at admission (${dt(d.opened_at)} UTC). These are entry-time values, not current rates.</p>
       <dl class="kv">${kv("Net funding spread at entry", netRate == null ? "not recorded" : `${fmt(netRate * 100, 6)}% / h · ${fmt(netRate * 100 * 8760, 2)}% APR before costs`)}
         ${kv("Expected edge after costs", m.expected_net_edge_bps == null ? "not recorded" : `${fmt(m.expected_net_edge_bps, 2)} bps${req ? ` · normal requirement ${esc(req)}` : ""}`)}
-         ${kv("Forecast model", m.forecast_model ? "Settlement clocks + partial TWAP exposure; future rates are estimates" : "Legacy full-size hourly income assumption")}
+           ${kv("Forecast model", m.forecast_model ? d.manual ? "Settlement clocks + immediate paper exposure; future rates are estimates" : "Settlement clocks + partial TWAP exposure; future rates are estimates" : m.expected_net_edge_bps == null ? "not recorded" : "Legacy hourly income estimate")}
          ${kv("Configured horizon ceiling", s.expected_hold_hours == null ? "not recorded" : `${fmt(s.expected_hold_hours, 0)} h; not guaranteed earning time`)}
          ${m.forecast_horizon_hours == null ? "" : kv("History-capped forecast horizon", `${fmt(m.forecast_horizon_hours, 2)} h until assumed exit begins`)}
          ${m.forecast_equivalent_target_hours == null ? "" : kv("Forecast full-target equivalent exposure", `${fmt(m.forecast_equivalent_target_hours, 2)} h`)}
          ${m.settlement_breakeven_hours == null ? "" : kv("Funding cost break-even in forecast", m.settlement_breakeven_hours === "unreachable" ? "Not reached" : `${fmt(m.settlement_breakeven_hours, 2)} h`)}
         ${kv("Volatility at entry", m.low_vol_score == null ? "not recorded" : `${fmt(m.low_vol_score, 2)}${s.low_vol_max_percentile == null ? "" : ` / max ${fmt(s.low_vol_max_percentile, 0)}`}`)}
         ${kv("Executable entry spread", m.entry_spread_pct == null ? "not recorded" : `${fmt(m.entry_spread_pct, 4)}%`)}
-        ${s.mean_funding_apr_pct == null ? "" : kv("7-day average funding spread", `${fmt(s.mean_funding_apr_pct, 2)}% APR${s.selection_metric === "mean" ? " · selection metric" : ""}`)}
-        ${s.twap_entry_duration_minutes == null ? "" : kv("Entry plan", `${fmt(s.twap_entry_duration_minutes / 60, 0)} h TWAP · ${d.entry_plan?.slices ?? "n/a"} slices per leg`)}</dl></div>
+         ${s.mean_funding_apr_pct == null ? "" : kv("7-day average funding spread", `${fmt(s.mean_funding_apr_pct, 2)}% APR${s.selection_metric === "mean" ? " · selection metric" : ""}`)}
+         ${s.median_funding_apr_pct == null ? "" : kv("7-day median funding spread", `${fmt(s.median_funding_apr_pct, 2)}% APR${s.selection_metric === "median" ? " · ranking metric" : ""}`)}
+        ${d.manual ? kv("Entry plan", `Immediate batch · ${d.entry_plan?.slices ?? "n/a"} paired orders`) : s.twap_entry_duration_minutes == null ? "" : kv("Entry plan", `${fmt(s.twap_entry_duration_minutes / 60, 0)} h TWAP · ${d.entry_plan?.slices ?? "n/a"} slices per leg`)}</dl></div>
     <div class="stack"><div class="card"><h2 style="margin-bottom:6px">14-day average funding (at entry)</h2>
       ${a14 ? `<p class="note" style="margin:0 0 10px">${a14.start && a14.end ? `${dt(a14.start)} → ${dt(a14.end)} · ` : ""}saved hourly history, annualised, before fees and slippage.</p>
         ${a14rows ? `<dl class="kv">${a14rows}${kv("Net spread (short − long)", a14.available ? `<span class="${cls(a14.net_apr_pct)}">${fmt(a14.net_rate_per_hour_pct, 6)}% / h · ${fmt(a14.net_apr_pct, 2)}% APR</span>` : "not available")}</dl>` : ""}
         ${a14.available ? `<p class="note">${a14.expected_samples_per_leg} hourly samples per venue across the whole 14-day window.</p>` : `<p class="note">Unavailable: ${esc(a14.reason)}${a14.legs?.length ? ` Saved samples: ${a14.legs.map(f => `${esc(f.venue)} ${f.samples}/${a14.expected_samples_per_leg}`).join("; ")}.` : ""}</p>`}` : empty("The server has not supplied the saved history summary.")}</div>
-      ${funding ? `<div class="card"><h2 style="margin-bottom:10px">Saved discovery funding</h2><dl class="kv">${funding}</dl><p class="note">Zero Delta snapshot${s.funding_as_of ? " as of " + dt(s.funding_as_of) : ""}${crossChecked ? "; both rates passed the direct-venue cross-check before admission" : ""}. Future settlements may differ.</p></div>` : ""}</div></div>
+       ${funding ? `<div class="card"><h2 style="margin-bottom:10px">Saved discovery funding</h2><dl class="kv">${funding}</dl><p class="note">Zero Delta snapshot rates${crossChecked ? "; both passed the direct-venue cross-check before admission" : ""}. The 7-day history window${s.history_ends_at ? ` ends ${dt(s.history_ends_at)} UTC` : " end was not recorded"}. These rates are not future payments.</p></div>` : ""}</div></div>
     <div class="card mt"><details data-key="entry-checks"><summary>All ${checks.length} recorded entry checks</summary>
       ${checks.length ? table([["Check"], ["Result"], ["Measured"], ["Requirement"]], checks.map(c => `<tr><td>${esc(label(c))}</td><td>${c.passed ? `<span class="chip good">${icon("check-circle")}Passed</span>` : c.blocking === "info" ? `<span class="chip warn">${icon("warning")}Research override</span>` : `<span class="chip bad">${icon("x-circle")}Did not pass</span>`}</td><td class="mono" style="font-size:.8rem">${esc(c.value)}</td><td class="muted" style="font-size:.8rem">${esc(c.limit)}</td></tr>`)) : `<p class="muted">No original checks recorded.</p>`}</details></div>`;
 }
 
 /* ---------- the plan: identify, select, simulate, then verify and trade ---------- */
-function picksTable(rows, emptyText) {
+function picksTable(rows, emptyText, metric) {
    if (!rows.length) return empty(esc(emptyText), "target");
-  return table([["#", "num"], ["Coin"], ["Long on (pays less)"], ["Short on (earns more)"], ["7-day APR", "num"], ["Snapshot APR", "num"], ["Steady", "num"], ["Replay (pick week)", "num"], ["Forward trial"], ["Availability"]],
+  return table([["#", "num"], ["Coin"], ["Long"], ["Short"], [`7-day ${metricName(metric)} APR`, "num"], ["Provider snapshot APR", "num"], ["Positive hours", "num"], ["Replay (pick week)", "num"], ["Forward trial"], ["Availability"]],
     rows.map(r => { const s = r.simulation;
       return `<tr><td class="num">${r.rank}</td><td><b>${esc(r.asset)}</b>${r.asset_class && r.asset_class !== "crypto" ? ` <span class="tag">${esc(r.asset_class.replace("_", " "))}</span>` : ""}</td><td>${esc(r.long)} <span class="sub">${esc((r.long_type || "").toLowerCase())}</span></td><td>${esc(r.short)} <span class="sub">${esc((r.short_type || "").toLowerCase())}</span></td>
          <td class="num ${cls(r.score_apr)}">${pct(r.score_apr)}</td><td class="num ${cls(r.now_apr)}">${pct(r.now_apr)}</td><td class="num">${fmt(r.steady * 100, 0)}%${r.spike_diagnostics?.largest_positive_contribution != null ? `<span class="sub">largest hour: ${fmt(r.spike_diagnostics.largest_positive_contribution * 100, 1)}% of positive edge</span><span class="sub">without largest: ${pct(r.spike_diagnostics.mean_without_largest_apr)} APR</span>` : ""}</td>
@@ -776,75 +840,195 @@ function picksTable(rows, emptyText) {
         <td>${!r.tradable ? `<span class="muted">—</span>` : fwdChip(r.forward)}${r.forward?.trade_id ? ` <a class="link" href="#/trades/${encodeURIComponent(r.forward.trade_id)}">${esc(r.forward.trade_id)}</a>` : ""}${r.tradable && r.forward?.reason && !r.forward?.trade_id ? `<span class="sub">${esc(plainList(r.forward.entry_wait || r.forward.reason).slice(0, 3).join(" · "))}</span>` : ""}</td>
         <td>${r.tradable ? `<span class="chip good">${icon("check-circle")}Tradable</span>` : `<span class="chip">${icon("prohibit")}Not tradable</span><span class="sub">${esc(r.why_not || "")}</span>`}</td></tr>`; }));
 }
+function renderEntryCandidates() {
+  const entry = data.entries, cap = $("pl-entry-count"), target = $("pl-entries");
+  if (!entry) { cap.textContent = ""; setHTML(target, skeleton(4)); return; }
+  const all = entry.rows || [], q = $("pl-q").value.trim().toLowerCase();
+   const rows = all.filter(r => !q || [r.asset, r.long, r.short].join(" ").toLowerCase().includes(q));
+  cap.textContent = `${rows.length} of ${all.length} routes · ${all.filter(r => r.watching).length} watching`;
+  if (!rows.length) {
+    const message = entry.provider_block ? "New entries stopped: " + plain(entry.provider_block) + "."
+      : q && all.length ? "No route matches the filter."
+      : entry.at ? "No compatible tradable routes in this sweep."
+      : "Waiting for a fresh scan to build the entry list. Saved replay picks cannot open a trade.";
+    setHTML(target, empty(esc(message), "magnifying-glass"));
+    return;
+  }
+  const wait = r => r.watching ? `<span class="chip warn">${icon("hourglass")}Watching</span>` : "";
+  const blocked = data.overview?.kill_switch?.pause_new_entries || data.overview?.kill_switch?.emergency_flatten ||
+    data.overview?.blocked_reason;
+  const metric = metricName(entry.metric);
+  setHTML(target, (blocked ? `<p class="note">New entries are paused or blocked. Existing trades are still managed.</p>` : "") +
+    table([["#", "num"], ["Coin"], ["Long"], ["Short"], [`7-day ${metric} APR`, "num"], ["Provider snapshot APR", "num"],
+      ["Latest exchange check"], ["Direct net funding APR", "num"], ["Forecast after costs", "num"], ["Entry status"]], rows.map(r => {
+      const c = r.check, f = r.forward;
+      const result = c?.outcome ? outChip(c.outcome) : c ? `<span class="chip warn">${icon("warning")}Data unavailable</span>` : "—";
+      const pending = r.excluded_reason ? `<span class="chip">${icon("prohibit")}Not queued</span>`
+        : f?.trade_id ? `${fwdChip(f)} <a class="link" href="#/trades/${encodeURIComponent(f.trade_id)}">${esc(f.trade_id)}</a>`
+        : f?.status === "active" || f?.status === "set_aside" ? fwdChip(f) : wait(r) || fwdChip(f);
+      const failed = c?.failed || [], reasons = distinctChecks(failed).map(plain);
+      const why = r.excluded_reason || (f?.reason !== c?.failed?.join(", ") ? f?.reason : "");
+      return `<tr><td class="num">${r.rank}</td><td><b>${esc(r.asset)}</b></td><td>${esc(r.long)}</td><td>${esc(r.short)}</td>
+        <td class="num ${cls(r.score_apr)}">${pct(r.score_apr, 2)}</td><td class="num ${cls(r.now_apr)}">${pct(r.now_apr, 2)}</td>
+        <td>${result}${c?.at ? `<span class="sub" title="${esc(dt(c.at))} UTC">${esc(ago(c.at))}</span>` : ""}${reasons.length ? `<details data-key="entry-${esc(r.asset)}-${esc(r.long)}-${esc(r.short)}"><summary>${reasons.length} blocker${reasons.length === 1 ? "" : "s"}</summary>${reasons.map(x => `<span class="sub">${esc(x)}</span>`).join("")}</details>` : ""}</td>
+        <td class="num ${cls(c?.net_funding_per_hour)}">${pct(c?.net_funding_per_hour == null ? null : Number(c.net_funding_per_hour) * 876000, 2)}</td>
+        <td class="num ${cls(c?.expected_net_edge_bps)}">${c?.expected_net_edge_bps == null ? "—" : fmt(c.expected_net_edge_bps, 1) + " bps"}</td>
+        <td>${pending}${why ? `<span class="sub">${esc(human(why))}</span>` : ""}</td></tr>`;
+    }), {tall: true}) + `<p class="note">Provider APR is frozen at the scan. Direct funding APR and the after-cost forecast are from the latest check. Once a trade opens, other routes for that coin are held back.</p>`);
+}
 function renderPlan() {
+  renderTopRoutes("pl-top", data.entries);
+  renderEntryCandidates();
   const sel = data.selection, o = data.overview; if (!sel || !o) { setHTML($("pl-steps"), skeleton(2)); return; }
   const sw = o.sweep || {}, overall = sel.overall || [], tradable = sel.tradable || [];
-  $("pl-when").textContent = sel.at ? `Selected ${ago(sel.at)}` : "";
+  $("pl-when").textContent = data.entries?.at ? dated(data.entries.at, "Entry list built") : "No fresh entry list yet";
   const step = (n, k, v, d) => `<div class="step"><div class="k"><b>${n}</b>${k}</div><div class="v">${v}</div><p>${d}</p></div>`;
   setHTML($("pl-steps"), [
-    step(1, "Identify", fmt(sw.pairs_total ?? sel.pairs_considered ?? 0, 0) + " pairs", sel.source === "postgres" ? "hourly database summaries screened; shortlisted markets validated against 7 days of history" : `every coin Zero Delta lists (${sw.assets_scanned ?? "…"} read), each with its last 7 days of funding`),
-    step(2, "Select", sel.count ? `best ${sel.count}` : "none yet", `one pair per coin, ranked on the 7-day ${sel.metric === "median" ? "median" : "average"} edge, with each leg's exchange named`),
+    step(1, "Identify", sw.pairs_total == null ? "awaiting completed scan" : `${fmt(sw.pairs_total, 0)} pairs`, "history-validated pairs from the last completed scan, not the entire market"),
+    step(2, "Select", `${tradable.length} replay highlight${tradable.length === 1 ? "" : "s"}`, `by 7-day ${metricName(sel.metric || data.entries?.metric) || "configured"} funding${sel.one_per_asset ? " · one per coin" : ""}; separate from the entry routes`),
     step(3, "Simulate", sel.source === "postgres" ? "replay + frozen picks" : "replay + walk-forward", sel.source === "postgres" ? "original picks and evidence frozen for a week-later assessment; today's shortlist is not used as a past market universe" : "each pick replayed through the bot's rules; the same selection tested on a week it could not see"),
-    step(4, "Verify & trade", `${sw.verified || 0} checked · ${(sw.opened || 0) + (sw.shadow_opened || 0)} opened`, "live checks on the exchanges; spread and volatility re-checked before every slice")
+    step(4, "Verify & trade", sw.verified == null ? "awaiting completed scan" : `${sw.verified} checked · ${(sw.opened || 0) + (sw.shadow_opened || 0)} opened`, "last completed scan; ongoing exchange checks are shown below")
   ].join(""));
-  setHTML($("pl-tradable"), picksTable(tradable, "None of the top pairs can be traded yet: they need an exchange connector the bot does not have."));
-  setHTML($("pl-overall"), picksTable(overall, "No selection yet: waiting for the first sweep."));
+  setHTML($("pl-tradable"), (sel.at ? `<p class="note">${dated(sel.at, sel.from_database ? "Saved replay snapshot" : "Replay picks selected")}${sel.one_per_asset ? " · one per coin" : ""}. This list can differ from the top entry routes above.</p>` : "")
+    + picksTable(tradable, "No pairs qualify for the replay highlights yet.", sel.metric));
+  setHTML($("pl-overall"), picksTable(overall, "No replay picks recorded.", sel.metric));
   const wf = sel.rule_check || {}, src = wf.tradable || [], sum = wf.tradable_summary;
   const palette = ["var(--accent)", "var(--info-fill)", "var(--warn-fill)"];
-  const series = src.filter(r => r.realised).map((r, i) => ({name: `${r.asset} ${r.long} → ${r.short}`, color: palette[i % 3], points: r.realised.curve.map(c => ({t: new Date(c.at).getTime(), v: c.net}))}));
-  const cmp = rows => table([["Picked"], ["Pair"], ["Pick-week replay", "num"], ["Unseen next week", "num"], ["How it ended"]], rows.map(r => `<tr><td class="muted">${dt(r.picked_at)}</td><td><b>${esc(r.asset)}</b> <span class="muted">${esc(r.long)} → ${esc(r.short)}</span></td><td class="num">${r.predicted ? signMoney(r.predicted.net) : "n/a"}</td><td class="num ${cls(r.realised?.net)}"><b>${r.realised ? signMoney(r.realised.net) : "n/a"}</b></td><td class="muted">${esc((r.realised?.exit_reason || "history incomplete").replaceAll("_", " "))}</td></tr>`));
+  const series = src.filter(r => r.realised?.curve?.length).map((r, i) => ({name: `${r.asset} ${r.long} → ${r.short}`, color: palette[i % 3], points: r.realised.curve.map(c => ({t: new Date(c.at).getTime(), v: c.net}))}));
+  const cmp = rows => table([["Picked (UTC)"], ["Pair"], ["Pick-week estimate", "num"], ["Next-week estimate", "num"], ["Replay result"]], rows.map(r => `<tr><td class="muted">${dt(r.picked_at)}</td><td><b>${esc(r.asset)}</b> <span class="muted">${esc(r.long)} → ${esc(r.short)}</span></td><td class="num">${signMoney(r.predicted?.net)}</td><td class="num ${cls(r.realised?.net)}"><b>${signMoney(r.realised?.net)}</b></td><td class="muted">${esc(human(r.realised?.exit_reason || r.realised?.reason || r.reason || "not recorded"))}</td></tr>`));
   const tile = (l, v, klass = "") => `<div class="fstep"><div class="v ${klass}">${v}</div><div class="l">${l}</div></div>`;
-  setHTML($("pl-wf"), src.length ? `<div class="funnel" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px">${sum ? [tile("picks tested", sum.picks), tile("pick-week replay promised", signMoney(sum.predicted_net), cls(sum.predicted_net)), tile("unseen week actually paid", signMoney(sum.realised_net), cls(sum.realised_net)), tile("made money", `${sum.profitable} of ${sum.picks}`, sum.profitable ? "pos" : "neg")].join("") : ""}</div>
+  setHTML($("pl-wf"), src.length ? `<div class="funnel" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px">${sum ? [tile("picks tested", sum.picks), tile("pick-week estimate", signMoney(sum.predicted_net), cls(sum.predicted_net)), tile("next-week estimate", signMoney(sum.realised_net), cls(sum.realised_net)), tile("profitable in replay", `${sum.profitable} of ${sum.picks}`, sum.profitable ? "pos" : "neg")].join("") : ""}</div>
     ${cmp(src)}${series.length ? `<div class="mt">${timeChart(series, {w: slotWidth("full") - 2, label: "Estimated net profit of last week's picks during the unseen week", fmt: v => signMoney(v), lines: [{at: 0, color: "var(--axis)", label: "break-even"}]})}</div>` : ""}`
      : empty(wf.status === "prospective_only" ? "Prospective assessment: today's shortlist cannot reconstruct last week's full market universe. Frozen picks mature after seven days." : "Needs two complete weeks of shared funding history.", "clock"));
   const track = (sel.track_record || []).filter(r => r.kind === "tradable").slice(0, 12);
-  setHTML($("pl-track"), track.length ? cmp(track.map(r => ({...r, realised: r.result}))) : empty("Building a track record: the first saved picks mature seven days after they were made.", "hourglass"));
-  $("pl-note").textContent = "The pick-week replay is an in-sample diagnostic. Walk-forward and track-record figures are hourly estimates: today's volume filter, assumed fees and slippage, no historical spread or 1-minute volatility, no venue basis. Forward trials use live venue data and the real engine. All figures are paper money.";
+  setHTML($("pl-track"), track.length ? cmp(track.map(r => ({...r, realised: r.result || r}))) : empty("Building a track record: the first saved picks mature after the next week's data is available.", "hourglass"));
+  $("pl-note").textContent = "Replays and track-record results are estimates, not executions: they use hourly data, assumed costs, and no historical order-book or 1-minute volatility checks. Forward results are separate and follow the trade's recorded mode.";
 }
 
 /* ---------- scanner ---------- */
 function renderScanner() {
   const o = data.overview; if (!o) { setHTML($("sc-funnel"), skeleton(3)); return; }
   const sw = o.sweep || {}, pr = sw.progress || {};
-  $("sc-when").textContent = sw.finished_at ? `Finished ${ago(sw.finished_at)} · took ${dur(sw.duration_seconds)}` : "";
-  setHTML($("sc-state"), pr.running ? `<span class="chip info">${icon("pulse")}Sweeping · ${pr.done} of ${pr.total}</span>` : sw.aborted ? `<span class="chip bad">${icon("warning")}Stopped early: ${esc(sw.aborted)}</span>` : sw.assets_total ? `<span class="chip good">${icon("check-circle")}Complete</span>` : "");
-  const steps = [["coins listed", sw.assets_total], ["coins read", sw.assets_scanned], ["coins with pairs", sw.assets_with_pairs], ["possible pairs", sw.pairs_total], ["tradable here", sw.tradable_pairs], ["checked live", sw.verified], ["passed every check", sw.passed || 0]];
+  $("sc-when").textContent = sw.finished_at ? `${dated(sw.finished_at, "Last sweep")} ${sw.duration_seconds == null ? "" : " · " + dur(sw.duration_seconds)}` : "";
+  setHTML($("sc-state"), pr.running ? `<span class="chip info">${icon("pulse")}${pr.done >= pr.total && pr.total ? "Verifying routes" : `Reading · ${pr.done} of ${pr.total}`}</span>`
+    : o.provider_block || sw.aborted ? `<span class="chip bad">${icon("warning")}New entries blocked: ${esc(plain(o.provider_block || sw.aborted))}</span>`
+    : sw.partial ? `<span class="chip warn">${icon("warning")}Partial data</span>` : sw.finished_at ? `<span class="chip good">${icon("check-circle")}Complete</span>` : "");
+  const steps = [["coins in universe", sw.assets_total], ["coins read", sw.assets_scanned], ["coins with pairs", sw.assets_with_pairs], ["validated pairs", sw.pairs_total], ["supported venue pairs", sw.tradable_pairs], ["exchange decisions", sw.verified], ["passed entry checks", sw.passed]];
   const max = Math.max(1, ...steps.map(s => s[1] || 0));
-   let funnel = (pr.running ? `<div class="chart-cap"><span>Reading coins from Zero Delta</span><b>${pr.done} / ${pr.total}</b></div><div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${pr.total}" aria-valuenow="${pr.done}" aria-label="Sweep progress" style="margin-bottom:16px"><i style="width:${pr.total ? pr.done / pr.total * 100 : 0}%"></i></div>` : "")
-    + (sw.assets_total ? `<div class="funnel">${steps.map(([l, v], i) => `<div class="fstep ${i === steps.length - 1 ? "end" : ""}"><div class="v">${fmt(v || 0, 0)}</div><div class="l">${l}</div><div class="bar"><i style="width:${Math.max(2, (v || 0) / max * 100)}%"></i></div></div>`).join("")}</div>
-       ${sw.assets_failed ? `<p class="note">${sw.assets_failed} coin(s) could not be read this time.</p>` : ""}` : empty("The first sweep is still running.", "hourglass"));
+    let funnel = (pr.running && pr.total ? `<div class="chart-cap"><span>History targets processed</span><b>${pr.done} / ${pr.total}</b></div><div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${pr.total}" aria-valuenow="${pr.done}" aria-label="History scan progress" style="margin-bottom:16px"><i style="width:${pr.done / pr.total * 100}%"></i></div>` : "")
+    + (sw.assets_total != null ? `<div class="funnel">${steps.map(([l, v], i) => `<div class="fstep ${i === steps.length - 1 ? "end" : ""}"><div class="v">${fmt(v, 0)}</div><div class="l">${l}</div><div class="bar"><i style="width:${(v ?? 0) / max * 100}%"></i></div></div>`).join("")}</div>
+       <p class="note">Counts are from the last completed scan. ${sw.assets_failed ? `${sw.assets_failed} scan target(s) had unavailable or incomplete data. ` : ""}${sw.watching ?? 0} routes currently watching.</p>` : empty(sw.aborted ? "No completed scan is available for this batch." : "No scan has completed yet.", "hourglass"));
    const discovery = o.discovery || {};
    if (o.data_source === "postgres") {
      funnel += `<p class="note">PostgreSQL · ${fmt(discovery.summary_rows, 0)} venue summaries · analysis boundary ${dt(discovery.as_of)} · fetched ${dt(discovery.fetched_at)}. ${discovery.summary_refresh_verified ? "Upstream refresh verified." : "Upstream summary refresh marker unavailable; selected raw-market coverage is checked separately."}</p>
        <details data-key="database-screening"><summary>Provisional screening: ${(discovery.screening || []).length} researched pairs</summary>
-       ${(discovery.screening || []).length ? table([["Coin"], ["Long"], ["Short"], ["Summary APR difference", "num"], ["History"]], discovery.screening.map(r => `<tr><td>${esc(r.asset)}</td><td>${esc(r.long)}</td><td>${esc(r.short)}</td><td class="num">${pct(r.provisional_apr)}</td><td>${r.history_status === "validated" ? "Validated" : "Not kept: history incomplete, or current edge not positive"}</td></tr>`)) : empty("No eligible summary pairs in this batch.")}
+        ${(discovery.screening || []).length ? table([["Coin"], ["Long"], ["Short"], ["Summary APR difference", "num"], ["History"]], discovery.screening.map(r => `<tr><td>${esc(r.asset)}</td><td>${esc(r.long)}</td><td>${esc(r.short)}</td><td class="num">${pct(r.provisional_apr)}</td><td>${r.history_status === "validated" ? "Validated" : r.history_status ? "Not validated" : "Validation pending"}</td></tr>`)) : empty("No eligible summary pairs in this batch.")}
        <p class="note">Final rankings cover the history-validated shortlist. Summary ranks are preliminary, before fees and live checks.</p></details>`;
    }
    setHTML($("sc-funnel"), funnel);
   const b = o.top_blockers || [], bmax = Math.max(1, ...b.map(x => x.count));
-  setHTML($("sc-blockers"), b.length ? b.map(x => `<div class="hbar"><span>${esc(plainReason(x.plain === x.check ? x.check : x.plain))}</span><div class="track" aria-hidden="true"><i style="width:${x.count / bmax * 100}%"></i></div><span class="num" style="text-align:right">${x.count}</span></div>`).join("") + `<p class="note">Counted over the last 200 live checks. One pair can fail several checks at once.</p>` : empty("No rejections recorded yet."));
+   setHTML($("sc-blockers"), b.length ? b.map(x => `<div class="hbar"><span>${esc(plainReason(x.plain === x.check ? x.check : x.plain))}</span><div class="track" aria-hidden="true"><i style="width:${x.count / bmax * 100}%"></i></div><span class="num" style="text-align:right">${x.count}</span></div>`).join("") + `<p class="note">From up to 200 saved decision records, not just this scan. A route can fail more than one check.</p>` : empty("No blockers recorded."));
   const sev = ui.severity, al = (data.alerts || []).filter(a => sev === "all" || a.severity !== "info");
   setHTML($("sc-sev"), [["important", "Warnings"], ["all", "All"]].map(([k, t]) => `<button type="button" data-sev="${k}" aria-pressed="${sev === k}">${t}</button>`).join(""));
   setHTML($("sc-alerts"), al.length ? groupAlerts(al).map(alertRow).join("") : empty(sev === "all" ? "No alerts yet." : "No warnings. Switch to All to see every alert.", "check-circle"));
   const q = ($("sc-q").value || "").trim().toUpperCase();
   const coins = Object.entries(o.scans).filter(([a]) => !q || a.includes(q)).sort((x, y) => (y[1].executable_pairs - x[1].executable_pairs) || (y[1].pairs - x[1].pairs));
-  setHTML($("sc-coins"), coins.length ? table([["Coin"], ["Venues listed", "num"], ["Volume and 7-day history ok", "num"], ["Possible pairs", "num"], ["Tradable here", "num"], ["Checked live", "num"], ["Result"]],
-    coins.map(([a, s]) => `<tr><td><b>${esc(a)}</b></td>${s.zero_delta_ok ? `<td class="num">${s.markets}</td><td class="num">${s.eligible_markets}</td><td class="num">${s.pairs}</td><td class="num">${s.executable_pairs}</td><td class="num">${s.verified}</td>
-      <td>${Object.entries(s.outcomes).map(([k, v]) => `${outChip(k)} <span class="muted num">×${v}</span>`).join(" ") || `<span class="muted">not selected</span>`}</td>` : `<td colspan="6" class="muted">unavailable: ${esc(s.note)}</td>`}</tr>`), {tall: true})
+   setHTML($("sc-coins"), coins.length ? table([["Coin"], ["Venues read", "num"], ["Volume and 7-day history OK", "num"], ["Validated pairs", "num"], ["Supported routes", "num"], ["Checked", "num"], ["Result"]],
+     coins.map(([a, s]) => `<tr><td><b>${esc(a)}</b><span class="sub">${s.scanned_at ? esc(ago(s.scanned_at)) : ""}</span></td><td class="num">${s.markets}</td><td class="num">${s.eligible_markets}</td><td class="num">${s.pairs}</td><td class="num">${s.executable_pairs}</td><td class="num">${s.verified}</td>
+        <td>${Object.entries(s.outcomes).map(([k, v]) => `${outChip(k)} <span class="muted num">×${v}</span>`).join(" ") || `<span class="muted">no decision recorded</span>`}${!s.zero_delta_ok && s.note ? `<span class="sub">${esc(human(s.note))}</span>` : ""}</td></tr>`), {tall: true})
     : empty(q ? "No coin matches this filter." : "No coins with pairs yet.", "magnifying-glass"));
 }
 
 /* ---------- market ---------- */
+let manualEntryRow = null, manualEntryPending = false;
+function marketEntryBlock(r) {
+  const o = data.overview, m = data.opps;
+  if (!r.executable) return "Route unavailable";
+  if (location.pathname !== "/dashboard") return "Direct dashboard only";
+  if (!o || errors.overview || errors.opps) return "Waiting for bot status";
+  if (o.mode !== "paper") return "Paper mode only";
+  if (!m.manual_entry_enabled) return "Operator token not configured";
+  if (o.provider_block || m.provider_block) return "Provider unavailable";
+  if (!r.entry_id || Date.parse(r.entry_expires_at) <= Date.parse(o.now)) return "Awaiting fresh snapshot";
+  if (o.kill_switch?.pause_new_entries || o.kill_switch?.emergency_flatten) return "Entries paused";
+  if (o.blocked_reason || o.entry_guards?.profit_gated_block) return "Entries blocked";
+  return null;
+}
+function marketEntryCell(r) {
+  const active = data.overview?.open_trade_by_asset?.[r.asset];
+  if (active) return `<a class="link" href="#/trades/${encodeURIComponent(active)}">View existing trade</a>`;
+  const blocked = marketEntryBlock(r);
+  if (blocked) return `<span class="muted">${esc(blocked)}</span>`;
+  return `<button type="button" class="btn" data-paper-entry="${esc(r.entry_id)}" aria-label="Open Trade: ${esc(r.asset)}, long ${esc(r.long)}, short ${esc(r.short)}" ${manualEntryPending ? "disabled" : ""}>Open Trade</button>`;
+}
+function showManualEntry(id) {
+  const row = data.opps?.pairs.find(r => r.entry_id === id);
+  if (!row || manualEntryPending || marketEntryBlock(row)) return;
+  manualEntryRow = row;
+  const size = data.overview.limits?.target_notional_per_leg_usd;
+  setHTML($("mk-entry-review"), `<dt>Coin</dt><dd>${esc(row.asset)}</dd><dt>Long</dt><dd>${esc(row.long)}</dd><dt>Short</dt><dd>${esc(row.short)}</dd><dt>Target per side</dt><dd>${money(size)}</dd>`);
+  $("mk-entry-token").value = "";
+  $("mk-entry-status").textContent = "";
+  $("mk-entry-dialog").showModal();
+}
+function manualEntryResult(message, tone, tradeId = null) {
+  const link = tradeId ? ` <a class="link" href="#/trades/${encodeURIComponent(tradeId)}">View trade ${esc(tradeId)}</a>` : "";
+  setHTML($("mk-entry-result"), `<div class="banner ${tone}">${icon(tone === "good" ? "check-circle" : "warning")}<p>${esc(message)}${link}</p></div>`);
+}
+async function submitManualEntry(event) {
+  event.preventDefault();
+  if (manualEntryPending || !manualEntryRow) return;
+  const tokenField = $("mk-entry-token"), token = tokenField.value.trim();
+  if (!token) { $("mk-entry-status").textContent = "Enter your operator token."; return; }
+  const row = manualEntryRow, dialog = $("mk-entry-dialog");
+  tokenField.value = "";
+  manualEntryPending = true;
+  tokenField.disabled = $("mk-entry-confirm").disabled = $("mk-entry-cancel").disabled = true;
+  $("mk-entry-status").textContent = "Checking exchanges and attempting the paper entry…";
+  setHTML($("mk-entry-result"), "");
+  renderMarket();
+  let close = true;
+  try {
+    const response = await fetch("/admin/manual-paper-entry", {
+      method: "POST", cache: "no-store", signal: AbortSignal.timeout(45000),
+      headers: {"Content-Type": "application/json", "X-Admin-Token": token},
+      body: JSON.stringify({opportunity_id: row.entry_id})
+    });
+    const result = await response.json();
+    if (response.status === 401) {
+      $("mk-entry-status").textContent = "That operator token was not accepted.";
+      close = false;
+    } else if (result.opened === true && result.run_mode === "paper") {
+      manualEntryResult(`${row.asset} paper trade opened.`, "good", result.trade_id);
+    } else if (result.trade_id) {
+      manualEntryResult(`${row.asset}: ${result.message || "Paper entry did not complete."} ${result.state === "CLOSED" ? "The trade is closed." : "Check the trade for its current state."}`, "warn", result.trade_id);
+    } else {
+      const detail = result.detail, checks = detail?.checks || [];
+      const message = typeof detail === "string" ? detail : detail?.message || "Paper entry could not be confirmed. Check Trades before retrying.";
+      manualEntryResult(message + (checks.length ? " " + checks.map(plainReason).join(" · ") : ""), "bad");
+    }
+  } catch {
+    manualEntryResult("The request result is unknown. Check Trades before retrying; no automatic retry was sent.", "warn");
+  } finally {
+    manualEntryPending = false;
+    tokenField.disabled = $("mk-entry-confirm").disabled = $("mk-entry-cancel").disabled = false;
+    if (close) { dialog.close(); refresh(true); } else tokenField.focus();
+    renderMarket();
+  }
+}
 function renderMarket() {
    const rows0 = (data.opps || {}).pairs; if (!rows0) { setHTML($("mk-table"), skeleton(5)); return; }
-   $("mk-description").textContent = data.opps.source === "postgres" ? "Best funding spreads among the history-validated database shortlist. Market-wide summary ranks are provisional (see Scanner)." : "The strongest funding spreads across every coin Zero Delta lists, from the latest sweep (7-day averages, annualised).";
+    $("mk-description").textContent = `Ranked by 7-day average APR across ${data.opps.source === "postgres" ? "the history-validated database shortlist" : "scanned assets"}. The plan ranks by ${metricName(data.overview?.ranking_metric) || "the configured metric"} and applies entry screening.`;
+    $("mk-when").textContent = data.opps.at ? dated(data.opps.at, "Snapshot") : "No market snapshot yet";
   const q = ($("mk-q").value || "").trim().toLowerCase(), onlyT = $("mk-tradable").checked;
   const rows = rows0.filter(r => (!onlyT || r.executable) && (!q || [r.asset, r.long, r.short].join(" ").toLowerCase().includes(q)));
   $("mk-count").textContent = `${rows.length} of ${rows0.length} pairs`;
-   setHTML($("mk-table"), rows.length ? table([["Coin"], ["Long (pays less)"], ["Short (earns more)"], ["Type"], ["7-day avg APR", "num"], ["Snapshot APR", "num"], ["Steady", "num"], ["Sign flips", "num"], ["Tradable"]],
-    rows.map(r => `<tr><td><b>${esc(r.asset)}</b></td><td>${esc(r.long)}</td><td>${esc(r.short)}</td><td class="muted">${esc(r.type)}</td><td class="num ${cls(r.mean_apr)}">${pct(r.mean_apr)}</td><td class="num ${cls(r.now_apr)}">${pct(r.now_apr)}</td><td class="num">${fmt(r.positive_ratio * 100, 0)}%</td><td class="num">${r.sign_flips}</td>
-      <td>${r.executable ? `<span class="chip good">${icon("check-circle")}Yes</span>` : `<span class="chip">${icon("prohibit")}No connector</span>`}</td></tr>`), {tall: true})
-    : empty(rows0.length ? "No pair matches these filters." : "Waiting for the first sweep.", "magnifying-glass"));
+   const note = data.overview?.provider_block || data.opps.provider_block ? `<p class="note">Provider unavailable. ${data.opps.at ? "Showing the last published snapshot." : "No snapshot has been published."}</p>`
+     : data.opps.partial ? `<p class="note">Partial scan: unavailable markets are not ranked.</p>` : "";
+   setHTML($("mk-table"), note + (rows.length ? table([["#", "num"], ["Coin"], ["Long"], ["Short"], ["Type"], ["7-day average APR", "num"], ["Provider snapshot APR", "num"], ["Positive hours", "num"], ["Sign flips", "num"], ["Tradable"], ["Entry"]],
+     rows.map((r, i) => `<tr><td class="num">${i + 1}</td><td><b>${esc(r.asset)}</b></td><td>${esc(r.long)}</td><td>${esc(r.short)}</td><td class="muted">${esc(r.type)}</td><td class="num ${cls(r.mean_apr)}">${pct(r.mean_apr, 2)}</td><td class="num ${cls(r.now_apr)}">${pct(r.now_apr, 2)}</td><td class="num">${r.positive_ratio == null ? "n/a" : pct(r.positive_ratio * 100, 0)}</td><td class="num">${esc(r.sign_flips ?? "n/a")}</td>
+       <td>${r.executable ? `<span class="chip good">${icon("check-circle")}Yes</span>` : `<span class="chip">${icon("prohibit")}Unavailable</span>`}</td><td class="nowrap">${marketEntryCell(r)}</td></tr>`), {tall: true})
+     : empty(rows0.length ? "No pair matches these filters." : data.opps.at ? "This snapshot has no ranked pairs." : "Waiting for the first completed scan.", "magnifying-glass")));
 }
 
 /* ---------- decisions ---------- */
@@ -853,13 +1037,14 @@ function renderDecisions() {
   const f = ui.decisionFilter, groups = {all: () => true, passed: d => ["ENTER", "ENTERED", "SHADOW_ENTERED"].includes(d.outcome), waiting: d => d.outcome === "WAIT", rejected: d => ["REJECT", "EXCHANGE_MISMATCH"].includes(d.outcome)};
   const list = all.filter(groups[f]);
   setHTML($("dc-filter"), [["all", "All"], ["passed", "Passed / opened"], ["waiting", "Waiting"], ["rejected", "Turned down"]].map(([k, t]) => `<button type="button" data-f="${k}" aria-pressed="${f === k}">${t} (${all.filter(groups[k]).length})</button>`).join(""));
-  $("dc-count").textContent = `latest ${all.length} checks`;
-  setHTML($("dc-table"), list.length ? table([["Time"], ["Pair"], ["Result"], ["Why"], ["Edge after costs", "num"], ["Volatility", "num"]],
-    list.map((d, i) => `<tr><td class="muted num">${time(d.at)}</td><td><b>${esc(d.asset)}</b><span class="sub">${esc(d.long)} → ${esc(d.short)}</span></td><td>${outChip(d.outcome)}${d.trade_id ? ` <a class="link" href="#/trades/${encodeURIComponent(d.trade_id)}">${esc(d.trade_id)}</a>` : ""}</td>
-      <td>${d.failed_plain.length ? d.failed_plain.map(x => `<span class="reason">${esc(plainReason(x))}</span>`).join("") : `<span class="muted">every check passed</span>`}
-        ${d.checks.length ? `<details data-key="d-${esc(d.at)}-${esc(d.asset)}"><summary>All ${d.checks.length} checks</summary><dl class="kv" style="margin-top:6px">${d.checks.map(c => `<dt>${c.passed ? `<span class="pos">${icon("check-circle")}</span>` : `<span class="neg">${icon("x-circle")}</span>`} ${esc(c.name.replaceAll("_", " "))}</dt><dd>${esc(c.value)} <span class="muted">(limit ${esc(c.limit)})</span></dd>`).join("")}</dl></details>` : ""}</td>
-       <td class="num">${d.expected_net_edge_bps == null ? "n/a" : fmt(d.expected_net_edge_bps, 1) + " bps"}</td><td class="num">${d.low_vol_score == null ? "n/a" : fmt(d.low_vol_score, 0) + " / " + (data.overview?.locked?.low_vol_percentile ?? "n/a")}</td></tr>`))
-    : empty(all.length ? "No decisions match this filter." : "Nothing has been checked yet.", "list-checks"));
+   $("dc-count").textContent = `${list.length} shown · ${all.length} recent audit records`;
+   setHTML($("dc-table"), list.length ? table([["Time (UTC)"], ["Pair"], ["Result"], ["Why"], ["Forecast after costs", "num"], ["Volatility", "num"]],
+     list.map(d => { const failed = distinctChecks(d.failed || []);
+       return `<tr><td class="muted num">${dt(d.at)}</td><td><b>${esc(d.asset)}</b><span class="sub">${esc(d.long)} → ${esc(d.short)}</span></td><td>${outChip(d.outcome)}${d.trade_id ? ` <a class="link" href="#/trades/${encodeURIComponent(d.trade_id)}">${esc(d.trade_id)}</a>` : ""}</td>
+       <td>${failed.length ? failed.map(x => `<span class="reason">${esc(plain(x))}</span>`).join("") : `<span class="muted">${d.checks.length && d.outcome === "ENTER" ? "Recorded checks passed" : d.trade_id ? "Trade recorded; see its saved entry checks" : "No failed checks recorded"}</span>`}
+         ${d.checks.length ? `<details data-key="d-${esc(d.id ?? [d.at, d.asset, d.long, d.short].join("-"))}"><summary>All ${d.checks.length} checks</summary><dl class="kv" style="margin-top:6px">${d.checks.map(c => `<dt>${c.passed ? `<span class="pos">${icon("check-circle")}</span>` : `<span class="neg">${icon("x-circle")}</span>`} ${esc(c.name.replaceAll("_", " "))}</dt><dd>${esc(c.value)} <span class="muted">(limit ${esc(c.limit)})</span></dd>`).join("")}</dl></details>` : ""}</td>
+        <td class="num">${d.expected_net_edge_bps == null ? "n/a" : fmt(d.expected_net_edge_bps, 1) + " bps"}</td><td class="num">${d.low_vol_score == null ? "n/a" : `${fmt(d.low_vol_score, 1)}<span class="sub">${d.low_vol_limit ? "Required: " + esc(d.low_vol_limit) : "Limit not saved"}</span>`}</td></tr>`; }))
+     : empty(all.length ? "No decisions match this filter." : "Nothing has been checked yet.", "list-checks"));
 }
 
 /* ---------- settings ---------- */
@@ -871,52 +1056,95 @@ function renderSettings() {
   const o = data.overview; if (!o) { setHTML($("st-rules"), skeleton(4)); return; }
   const L = o.locked, kv = (l, v) => `<dt>${l}</dt><dd>${v}</dd>`;
   setHTML($("st-rules"), `<div class="card"><h2 style="margin-bottom:12px">Fixed by the specification</h2><dl class="kv">
-      ${kv("Maximum leverage", `${L.max_leverage}x`)}${kv("Entry time (TWAP)", `${L.twap_minutes / 60} hours, both legs together`)}${kv("Largest slice", `$${L.child_usd} per side`)}
+      ${kv("Maximum leverage", `${L.max_leverage}x`)}${kv("Automatic entry time (TWAP)", `${L.twap_minutes / 60} hours, both legs together`)}${kv("Largest slice", `$${L.child_usd} per side`)}
       ${kv("Volatility limit", `≤ ${L.low_vol_percentile}th percentile (1-minute data)`)}${kv("Negative entry spread", `at most ${L.spread_horizon_hours} hours of 7-day median funding`)}
-      ${kv("Slow exit", `at ${fmt(L.controlled_exit_ratio * 100, 0)}% of a side's starting balance, over 3 hours`)}${kv("Emergency exit", `below ${fmt(L.emergency_exit_ratio * 100, 0)}%, in about 1 minute`)}
-      ${kv("Stocks", "no entry within 3 days of earnings")}</dl></div>
-    <div class="card"><h2 style="margin-bottom:12px">Chosen for paper mode</h2><dl class="kv">${kv("Size per side", `$${fmt(o.limits.target_notional_per_leg_usd, 0)}`)}${kv("Leverage", `${o.limits.leverage}x`)}${kv("Maximum open trades", `${o.limits.max_concurrent_trades} <span class="muted">(shadow research trades are not counted)</span>`)}${kv("Discovery schedule", discoverySchedule(o))}${kv("Exchanges not used", o.excluded_venues && o.excluded_venues.length ? esc(o.excluded_venues.join(", ")) : "none")}</dl>
+       ${kv("Controlled exit", `at or below ${pct(L.controlled_exit_ratio == null ? null : L.controlled_exit_ratio * 100, 0)} of a side's starting equity · target ${dur(L.controlled_exit_minutes == null ? null : L.controlled_exit_minutes * 60)}`)}${kv("Emergency exit", `below ${pct(L.emergency_exit_ratio == null ? null : L.emergency_exit_ratio * 100, 0)} · target ${dur(L.emergency_exit_seconds)}`)}
+       ${kv("Stocks", L.earnings_blackout_days == null ? "not reported" : `no entry within ±${L.earnings_blackout_days} calendar days of earnings`)}</dl></div>
+     <div class="card"><h2 style="margin-bottom:12px">${esc(tradeMode({run_mode: o.mode}))} mode configuration</h2><dl class="kv">${kv("Target size per side", money(o.limits.target_notional_per_leg_usd))}${kv("Leverage", `${o.limits.leverage}x`)}${kv("Max profit-gated open trades", `${o.limits.max_concurrent_trades}`)}${kv("Same-coin entries", "At most one unfinished trade per coin")}${kv("Shadow research", o.limits.shadow_paper_enabled == null ? "not reported" : o.limits.shadow_paper_enabled ? `Enabled · up to ${o.limits.shadow_capacity} open trials` : "Disabled")}${kv("Discovery schedule", discoverySchedule(o))}${kv("Watch interval", dur(o.limits.watch_interval_seconds))}${kv("Entry ranking", `7-day ${metricName(o.ranking_metric) || "configured"} funding`)}${kv("Discovery venue scope", o.allowed_venues?.length ? esc(o.allowed_venues.join(", ")) : o.allowed_venues ? "No allowlist configured" : "Not reported")}${kv("Excluded from direct entry checks", o.excluded_venues && o.excluded_venues.length ? esc(o.excluded_venues.join(", ")) : "none")}</dl>
       ${o.entry_guards ? `<dl class="kv mt">${kv("Daily realized loss budget", o.entry_guards.max_daily_realized_loss_usd == null ? "Unconfigured (paper only)" : money(o.entry_guards.max_daily_realized_loss_usd))}${kv("Consecutive loss limit", o.entry_guards.max_consecutive_losses ?? "Unconfigured (paper only)")}${kv("Loss reentry cooldown", o.entry_guards.loss_reentry_cooldown_minutes == null ? "Unconfigured (paper only)" : `${o.entry_guards.loss_reentry_cooldown_minutes} minutes`)}</dl><p class="note">These controls stop additional exposure, not exits. Research and profit-gated records are scoped separately. Live mode requires explicit choices.</p>` : ""}
       <details class="mt" data-key="paper-defaults"><summary>${o.paper_defaults_in_use.length} settings use labelled paper defaults</summary><p class="mono muted" style="font-size:.8rem;margin-top:6px">${o.paper_defaults_in_use.map(esc).join(", ")}</p></details></div>`);
-  const comps = Object.entries(o.health), bad = comps.filter(([, c]) => !c.ok).length;
-  setHTML($("st-health-sum"), bad ? `<span class="chip bad">${icon("warning-circle")}${bad} problem${bad > 1 ? "s" : ""}</span>` : `<span class="chip good">${icon("check-circle")}All healthy</span>`);
-  setHTML($("st-health"), table([["Part"], ["Status"], ["Detail"], ["Updated", "num"]], comps.map(([n, c]) => `<tr><td><b>${esc(n)}</b></td><td>${c.ok ? `<span class="chip good">${icon("check-circle")}OK</span>` : `<span class="chip bad">${icon("x-circle")}Problem</span>`}</td><td class="muted">${esc(c.detail || "—")}</td><td class="num muted">${dur(c.age_seconds)} ago</td></tr>`)));
+   const comps = Object.entries(o.health), status = healthSummary(o);
+   setHTML($("st-health-sum"), `<span class="chip ${status[0]}">${icon(status[2])}${status[1]}</span>`);
+   setHTML($("st-health"), comps.length ? table([["Part"], ["Status"], ["Detail"], ["Updated", "num"]], comps.map(([n, c]) => `<tr><td><b>${esc(n)}</b></td><td>${c.ok ? `<span class="chip good">${icon("check-circle")}OK</span>` : c.critical === false ? `<span class="chip warn">${icon("warning")}Advisory</span>` : `<span class="chip bad">${icon("x-circle")}Problem</span>`}</td><td class="muted">${esc(c.detail || "—")}</td><td class="num muted">${dur(c.age_seconds)} ago</td></tr>`)) : empty("No components have reported yet."));
 }
 
 /* ---------- render + data loop ---------- */
 function render() {
-  renderNav(); renderStatus(); renderButtons();
+  renderNav(); renderStatus(); renderButtons(); renderFreshness();
   ({overview: renderOverview, trades: renderTrades, trade: renderTrade, plan: renderPlan, scanner: renderScanner, market: renderMarket, decisions: renderDecisions, settings: renderSettings}[ui.view] || renderOverview)();
 }
-async function get(path) { const r = await fetch(path, {cache: "no-store"}); if (!r.ok) throw new Error(path + " " + r.status); return r.json(); }
-/* Each view fetches only what it shows: every tab used to fetch all seven endpoints (about 0.9 MB and over 2 s of the
-   bot's time) every 5 s, and a slow answer let requests pile up. The next refresh is now scheduled only after the last
-   one finished, failures back off to 30 s, and data that changes once per sweep is refreshed once a minute. */
+async function get(path) {
+  const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const r = await fetch(path, {cache: "no-store", signal: controller.signal});
+    if (!r.ok) throw Object.assign(new Error(path + " " + r.status), {status: r.status});
+    return await r.json();
+  } finally { clearTimeout(timeout); }
+}
+/* Never overlap refresh cycles. A failed panel retains its last good data, not a fake empty list. */
 const SOURCES = {overview: "/api/overview", trades: "/api/trades", perf: "/api/performance", decisions: "/api/decisions?limit=60",
-  opps: "/api/opportunities", alerts: "/api/alerts?limit=60", selection: "/api/selection"};
-const NEEDS = {overview: ["perf", "alerts", "selection"], trades: ["perf"], trade: [], plan: ["selection"], scanner: ["alerts"],
+  opps: "/api/opportunities", alerts: "/api/alerts?limit=60", selection: "/api/selection", entries: "/api/entry-candidates"};
+const NEEDS = {overview: ["trades", "perf", "alerts", "entries"], trades: ["trades", "perf"], trade: [], plan: ["entries", "selection"], scanner: ["alerts"],
   market: ["opps"], decisions: ["decisions"], settings: []};
-const EVERY = {selection: 60000, opps: 60000};
-const fetchedAt = {};
-let refreshing = null, timer = null, failures = 0;
+const REVISION = {selection: "selection_at", opps: "market_at"};
+const DATA_NAME = {overview: "bot status", trades: "trade list", perf: "performance", decisions: "decision history",
+  opps: "market snapshot", alerts: "alerts", selection: "replay highlights", entries: "entry routes", detail: "trade detail"};
+const fetchedAt = {}, errors = {};
+let refreshing = null, pendingRefresh = false, timer = null, failures = 0;
+let paintQueued = false;
+function queuePaint() {
+  if (paintQueued) return;
+  paintQueued = true;
+  requestAnimationFrame(() => { paintQueued = false; render(); });
+}
+function renderFreshness() {
+  const keys = ["overview", ...NEEDS[ui.view], ...(ui.view === "trade" ? ["detail"] : [])], bad = keys.filter(k => errors[k]);
+  setHTML($("view-freshness"), bad.length ? `<div class="banner warn" role="status">${icon("warning")}<div><p><b>Could not refresh ${bad.map(k => DATA_NAME[k]).join(", ")}.</b> Where available, previous values are shown. Other panels still update.</p></div></div>` : "");
+}
+async function fetchPanels(keys, view, id) {
+  const path = key => key === "detail" ? "/api/trades/" + encodeURIComponent(id)
+    : key === "overview" && view === "scanner" ? "/api/overview?all_scans=true" : SOURCES[key];
+  await Promise.all(keys.map(async key => {
+    try {
+      const value = await get(path(key));
+      if (key === "detail" && ui.tradeId !== id) return;
+      delete errors[key];
+      fetchedAt[key] = Date.now();
+      if (key === "detail") { detail = value; detailFor = id; }
+      else data[key] = value;
+    } catch (e) {
+      if (key === "detail" && ui.tradeId !== id) return;
+      if (key === "detail" && e.status === 404) {
+        delete errors[key];
+        detail = {error: "Trade not found"}; detailFor = id;
+      } else errors[key] = true;
+    }
+    queuePaint();
+  }));
+}
 function refresh(force = false) {
   if ((ui.paused || document.hidden) && !force) return Promise.resolve();
-  if (refreshing) return refreshing;
+  if (refreshing) { if (force) pendingRefresh = true; return refreshing; }
   refreshing = (async () => {
-    const keys = ["overview", "trades", ...(NEEDS[ui.view] || [])];
-    const due = keys.filter(k => force || !(k in data) || !EVERY[k] || Date.now() - (fetchedAt[k] || 0) >= EVERY[k]);
+    const view = ui.view, id = ui.tradeId;
+    const keys = ["overview", ...NEEDS[view], ...(id ? ["detail"] : [])];
+    const due = keys.filter(k => force || !REVISION[k] || !(k in data) || errors[k] ||
+      Date.now() - (fetchedAt[k] || 0) >= 60000);
     try {
-      const values = await Promise.all(due.map(k => get(SOURCES[k])));
-      due.forEach((k, i) => { data[k] = values[i]; fetchedAt[k] = Date.now(); });
-      if (ui.failed) $("announce").textContent = "Connection to the bot restored.";
-      ui.failed = false; failures = 0;
-      if (ui.view === "trade") await loadDetail();
+      await fetchPanels(due, view, id);
+      // A new publication bypasses the 60 s cache immediately; the header is not a market-data timestamp.
+      const changed = keys.filter(k => REVISION[k] && !due.includes(k) && !errors.overview &&
+        (data.overview?.[REVISION[k]] ?? null) !== (data[k]?.at ?? null));
+      if (changed.length && ui.view === view) await fetchPanels(changed, view, id);
+      const failed = Boolean(errors.overview);
+      if (failed !== ui.failed) $("announce").textContent = failed ? "Cannot reach the bot. Retrying automatically." : "Connection to the bot restored.";
+      ui.failed = failed;
+      failures = failed ? failures + 1 : 0;
       render();
-    } catch (e) {
-      failures += 1;
-      if (!ui.failed) $("announce").textContent = "Cannot reach the bot. Retrying automatically.";
-      ui.failed = true; renderStatus();
-    } finally { refreshing = null; }
+    } finally {
+      refreshing = null;
+      if (pendingRefresh) { pendingRefresh = false; refresh(true); }
+    }
   })();
   return refreshing;
 }
@@ -929,6 +1157,7 @@ function schedule() {
 document.addEventListener("click", e => {
   const tr = e.target.closest("tr.clickable");
   if (tr && !e.target.closest("a,button,summary")) { location.hash = tr.dataset.href; return; }
+  const entry = e.target.closest("#mk-table [data-paper-entry]"); if (entry) { showManualEntry(entry.dataset.paperEntry); return; }
   const tf = e.target.closest("#tr-filter button"); if (tf) { ui.tradeFilter = tf.dataset.f; renderTrades(); return; }
   const df = e.target.closest("#dc-filter button"); if (df) { ui.decisionFilter = df.dataset.f; renderDecisions(); return; }
   const sv = e.target.closest("#sc-sev button"); if (sv) { ui.severity = sv.dataset.sev; renderScanner(); return; }
@@ -941,6 +1170,11 @@ $("td-tabs").addEventListener("keydown", e => {  /* arrow keys move between tabs
 });
 ["sc-q", "mk-q"].forEach(id => $(id).addEventListener("input", () => (id === "sc-q" ? renderScanner : renderMarket)()));
 $("mk-tradable").addEventListener("change", renderMarket);
+$("mk-entry-form").addEventListener("submit", submitManualEntry);
+$("mk-entry-cancel").onclick = () => $("mk-entry-dialog").close();
+$("mk-entry-dialog").addEventListener("cancel", e => { if (manualEntryPending) e.preventDefault(); });
+$("mk-entry-dialog").addEventListener("close", () => { manualEntryRow = null; $("mk-entry-token").value = ""; });
+$("pl-q").addEventListener("input", renderEntryCandidates);
 $("pause").onclick = () => { ui.paused = !ui.paused; $("announce").textContent = ui.paused ? "Automatic updates paused." : "Automatic updates resumed."; renderButtons(); renderStatus(); if (!ui.paused) refresh(true); };
 $("theme").onclick = () => { const next = document.documentElement.dataset.theme === "light" ? "dark" : "light"; document.documentElement.dataset.theme = next; try { localStorage.setItem("theme", next); } catch {} renderButtons(); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
@@ -948,7 +1182,7 @@ let resizeTimer = null; window.addEventListener("resize", () => { clearTimeout(r
 try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
 $("brand-icon").innerHTML = icon("arrows-left-right");
 ["i-arrow1", "i-arrow2", "i-arrow3"].forEach(id => { $(id).innerHTML = icon("caret-right"); });
-["i-search1", "i-search2"].forEach(id => { $(id).innerHTML = icon("magnifying-glass"); });
+["i-search1", "i-search2", "i-search3"].forEach(id => { $(id).innerHTML = icon("magnifying-glass"); });
 route(false); refresh(true).finally(schedule);
 </script>
 </body>

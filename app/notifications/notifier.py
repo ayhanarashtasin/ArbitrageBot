@@ -151,8 +151,8 @@ class Notifier:
                 log.warning("Telegram delivery failed (HTTP %s)", resp.status_code)
         except httpx.HTTPError as exc:
             log.warning("Telegram delivery failed (%s)", type(exc).__name__)  # never log the URL or token
-        except Exception:  # noqa: BLE001 - a delivery bug must never end the sender
-            log.exception("Telegram delivery failed")
+        except Exception as exc:  # noqa: BLE001 - a delivery bug must never end the sender or expose its request
+            log.warning("Telegram delivery failed (%s)", type(exc).__name__)
 
     async def flush(self, wait_seconds: float = SEND_TIMEOUT_SECONDS + 5) -> None:
         """Wait (bounded) until every queued message has been sent or has failed."""

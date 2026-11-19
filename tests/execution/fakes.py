@@ -17,7 +17,7 @@ D = Decimal
 class FakeSource(ExchangeAdapter):
     """Market data you control: set .mid, .book or .funding_rate between steps."""
 
-    def __init__(self, name: str, mid=100, *, size=1000, rate_per_hour="0", clock=None):
+    def __init__(self, name: str, mid=100, *, size=1000, rate_per_hour="0", clock=None, asset="BTC"):
         self.name = name
         self.clock = clock
         self.mid = D(str(mid))
@@ -26,7 +26,7 @@ class FakeSource(ExchangeAdapter):
         self.book_override: OrderBook | None = None
         self.candle_closes: list | None = None  # set to give the volatility filter something to read
         self.now = T0
-        self._meta = meta(venue=name)
+        self._meta = meta(venue=name).model_copy(update={"base": asset, "symbol": f"{asset}USDT"})
 
     def _now(self):
         return self.clock.now() if self.clock is not None else self.now
@@ -41,7 +41,7 @@ class FakeSource(ExchangeAdapter):
         now = self._now()
         boundary = now.replace(hour=(now.hour // 8) * 8, minute=0, second=0, microsecond=0) + timedelta(hours=8)
         info = funding(self.rate_per_hour, venue=self.name, now=now)
-        return info.model_copy(update={"next_funding_time": boundary})
+        return info.model_copy(update={"symbol": symbol, "next_funding_time": boundary})
 
     async def get_funding_history(self, symbol: str, limit: int = 100):
         return []
@@ -50,7 +50,7 @@ class FakeSource(ExchangeAdapter):
         raise NotImplementedError
 
     async def get_order_book(self, symbol: str, depth: int = 50) -> OrderBook:
-        return self.book_override or deep_book(mid=self.mid, size=self.size, venue=self.name, now=self._now())
+        return self.book_override or deep_book(mid=self.mid, size=self.size, venue=self.name, symbol=symbol, now=self._now())
 
     async def get_candles(self, symbol: str, timeframe: str = "1m", limit: int = 200) -> list[Candle]:
         if self.candle_closes is None:

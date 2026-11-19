@@ -22,7 +22,7 @@ Locked requirements retained by the loss-remediation changes:
 | Requirement | Implementation |
 |---|---|
 | More than $5M average 24-hour volume; at least seven complete days | Provider/history eligibility |
-| Six-hour paired entry; at most $100 per entry child per leg | `execution/twap.py`, `pair_executor.py` |
+| Six-hour automatic paired entry; at most $100 per entry child per leg | `execution/twap.py`, `pair_executor.py` |
 | At most 4x leverage | Settings guards and execution |
 | Current and historical median funding positive | Direct verifier and entry-slice gates |
 | Adverse entry spread covered by eight hours of positive seven-day median funding | Executable spread gate |
@@ -51,9 +51,10 @@ flowchart TD
     Pair --> Live[LiveVenue and explicitly gated private clients]
     Engine --> Store[Local persistence and audit trail]
     Scanner --> Store
-    Store --> API[Read-only API and dashboard]
+    Store --> API[Monitoring API and dashboard]
     Engine --> API
     Admin[Authenticated operator actions] --> Engine
+    Admin --> Verify
 ```
 
 | Responsibility | Main files |
@@ -80,6 +81,17 @@ blocks new discovery/admission, not direct-venue risk management or exit plannin
 
 ## Discovery and historical evidence
 
+`ZERO_DELTA_ALLOWED_VENUES` scopes new discovery to exact Zero Delta venue labels (case/punctuation-insensitive,
+not prefix-matched). The supplied configuration retains Binance, OKX, Bybit, Arcus, Gate, Deribit, Hyperliquid,
+Trade.xyz, Lighter and Variational: 10 exchange families, represented by 12 labels because Binance and Bybit
+keep both USDT and USDC markets. An unset/empty setting preserves the unrestricted source universe.
+
+The provider filters PostgreSQL summary results and Dash request keys/responses. Pair generation and selection
+enforce the scope independently, and the scanner's direct-data lookup cannot use unlisted venues as price fallbacks.
+Explicit exact-market reads may retain out-of-scope frozen picks for historical assessment only; they cannot become
+new candidates. No history is deleted, and the active-trade engine retains its independent, unfiltered venue lookup
+for management and protective exits. This configuration does not add direct adapters or live-order support.
+
 1. **Acquire:** Dash uses authorized session credentials; database mode reads
    `marts.fct_coin_exchange_summary` and bounded exact-market history from `public.perp_market_data`.
    The upstream database is separate from the bot's own persistence database.
@@ -89,14 +101,28 @@ blocks new discovery/admission, not direct-venue risk management or exit plannin
 3. **Validate:** apply volume, common-cutoff, freshness, continuity, symbol and compatibility checks. The
    default permits no missing hourly intervals. Gaps are not forward-filled. Unknown facts fail closed.
 4. **Select:** rank by the configured seven-day mean or median; no invented weighted score. By default
-   choose one pair per asset and require a positive current edge. Unsupported venues stay explicitly unavailable.
+   highlight one pair per asset and require a positive current provider edge. Unsupported venues stay explicitly
+   unavailable. Highlight limits affect display and replay, not entry eligibility.
 5. **Freeze:** save selected direction, evidence and parameters. Retain 14 days for historical diagnostics
    and original-direction week-later assessment. Saved picks and overlapping windows are not independent returns.
-6. **Verify:** fetch slower closed one-minute candles first, then fresh funding/books; resolve actual venue
-   metadata and compare timestamp-compatible provider/direct funding evidence before admission.
-7. **Watch:** selected waiting pairs are rechecked each minute; a new sweep replaces the selection watch list.
+6. **Verify:** check eligible pairs from the validated shortlist in rank order, including alternate venue
+   pairs for the same asset. Skip any further pairs for an asset with an open or entering trade. Finish
+   metadata, closed one-minute candles, fee/settlement-history reads and earnings clearance
+   on both legs before fetching current funding and then both books. Quote freshness is checked after volatility
+   calculation, with one bounded refresh; verification time counts toward provider-data age. Compare
+   timestamp-compatible provider/direct funding evidence before admission. An unavailable profitability forecast
+   waits for evidence; a computed nonpositive/insufficient forecast still rejects.
+7. **Watch:** recheck waiting candidates on the configured watch cadence; a new sweep replaces the watch list.
+   Verify one pair at a time, independent of the existing-trade risk loop. Startup restores only replay highlights
+   and requests a fresh sweep to rebuild the entry list. The plan displays the scanner's actual entry routes
+   separately from the ranked replay highlights.
+
+The engine serializes new admissions, enforces one unfinished trade per coin, and checks entry permissions and
+candidate freshness again after venue setup. Recovery, slices and exits use the stored trade's actual instruments
+and never switch venues just because a new pair is ranked higher.
 
 PostgreSQL discovery runs at UTC `:05` by default, with bounded retries and a bounded research shortlist.
+Some of the existing shortlist capacity is reserved for alternate executable routes on leading coins.
 This is **not** an exhaustive historical search of every raw market. The upstream summary has no authoritative
 refresh watermark; coverage of selected raw markets does not prove a completed global refresh.
 
@@ -327,9 +353,13 @@ venue/account evidence, and missing paper history cannot be reconstructed by inv
 - `/health` reports operational component health, **not profitability**. `/state` shows mode, kill switch,
   entry guard blocks, active trades and unconfigured controls. `/api/overview` includes guard settings,
   runtime request/loop diagnostics, discovery evidence and stale/unavailable markers.
-- Dashboard HTML is self-contained and read-only; it never calls admin endpoints.
-- Admin POST routes require `X-Admin-Token` plus actor/reason. Token absence disables them. The CLI reads
+- Dashboard HTML is self-contained. Its only write is the authenticated, paper-only Market entry; polling is read-only.
+- Admin POST routes require `X-Admin-Token`; kill controls also take actor/reason. Token absence disables them. The CLI reads
   the token privately rather than placing it in shell arguments.
+- Optional Telegram `/open COIN` uses the same paper-only Market entry. The runner long-polls outbound in its own
+  task and accepts only fresh, original private messages from the configured numeric user. It durably claims an
+  update before execution; a redelivery or restart is never a reason to enter again. Polling outages are advisory,
+  and outbound alert delivery is a separate setting.
 - New `logs/bot.log` and `logs/http.log` timestamps are UTC with `Z`; older unzoned log lines retain their
   original server-local clock. Bot alerts identify their trade. Files rotate and secret query values are masked.
 - Docker Compose supplies PostgreSQL, binds the API to localhost and explicitly forces paper/live-disabled mode.

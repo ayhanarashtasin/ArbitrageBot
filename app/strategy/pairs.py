@@ -24,7 +24,7 @@ from app.providers.zerodelta.models import (
     MarketEligibility,
     ZeroDeltaFundingObservation,
 )
-from app.providers.zerodelta.venues import VenueType
+from app.providers.zerodelta.venues import VenueAllowlist, VenueType
 
 from .analytics import EdgeStats, compute_edge_stats
 from .instruments import ContractKind, parse_market_identifier
@@ -108,7 +108,9 @@ def generate_pairs(analysis: AssetAnalysis, settings: ZeroDeltaSettings, *,
     The walk-forward check uses it to run the selection a week ago and then see what the following week paid.
     Volume and eligibility are today's (Zero Delta gives no past volume).
     """
-    eligible = [m for m in analysis.markets if m.eligible and _compatible(m, analysis.asset)]
+    allowed = VenueAllowlist(settings.allowed_venues)
+    eligible = [m for m in analysis.markets if allowed(m.snapshot.venue_name)
+                and m.eligible and _compatible(m, analysis.asset)]
     eligible.sort(key=lambda m: m.snapshot.venue_name.lower())
     out: list[PairAnalytics] = []
 

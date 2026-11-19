@@ -21,12 +21,15 @@ restart behavior, configuration requirements, and remaining live-readiness limit
    The selection-week replay is labelled **in-sample diagnostic**, not forward performance. Saved picks freeze their
    direction and parameters, then receive a week-later assessment. Hourly replays include TWAP, fees, slippage, normal
    exits and equity exits when complete prices exist; missing prices explicitly mark equity exits as untested.
-4. **Verify and trade.** Only the selected tradable pairs go to the live checks (executable prices, spread rule, fees, volatility,
-    Zero Delta cross-check) and, if every check passes, to a paper trade. With `SHADOW_PAPER_ENABLED=true` (default),
+4. **Verify and trade.** Check eligible tradable pairs from the validated shortlist in rank order, not just the
+    dashboard's top picks. If one pair fails or waits, check the next, including alternatives for the same coin.
+    Keep at most one open trade per coin. Entry still requires executable prices, the spread rule, fees, volatility
+    and the Zero Delta cross-check. With `SHADOW_PAPER_ENABLED=true` (default),
     a net-edge or portfolio rejection can instead become a clearly tagged **shadow research** trial in dedicated paper
     accounts. It keeps market safety and Alex's spread/volatility/earnings rules. The original rejection remains recorded.
-5. **Watch.** Waiting selections are verified every minute; every entry slice rechecks volatility, funding and executable
-   spread. A new sweep replaces the watch list. Existing positions keep their original direction until closed.
+5. **Watch.** Waiting candidates are rechecked on the watch cadence; every entry slice rechecks volatility, funding and executable
+   spread. A new sweep replaces the watch list. After a restart, replay highlights are restored for display; only a
+   fresh sweep can supply entry candidates. Existing positions keep their original venues and direction until closed.
 
 The ranking uses one plain metric on purpose: `project.md` forbids inventing a weighted score. Steadiness, sign flips and volume
 are shown next to each pick. Each shortlist defaults to one pair per coin and excludes nonpositive current edges.
@@ -36,17 +39,45 @@ trials use actual current venue data and the same execution/risk engine as gated
 
 ## What runs today
 
+### Funding-data venue scope
+
+The supplied configuration restricts new discovery and selections to **10 exchange families**: Binance, OKX, Bybit,
+Arcus, Gate, Deribit, Hyperliquid, Trade.xyz, Lighter and Variational. Binance and Bybit retain **both USDT and
+USDC** markets, making **12 exact Zero Delta venue labels**:
+
+```dotenv
+ZERO_DELTA_ALLOWED_VENUES=Binance USDT,Binance USDC,OKX,Bybit USDT,Bybit USDC,Arcus,Gate,Deribit,Hyperliquid,Trade.xyz,Lighter,Variational
+```
+
+The allowlist applies to PostgreSQL summary screening and Dash requests/responses, before new pair generation and
+selection. Names match exactly (ignoring case/punctuation), not by prefix: `OKX xPerps`, `Ligher on RH`, BloFin,
+MEXC, Bitget and all other unlisted venues are outside the new discovery universe. Unset/empty means unrestricted discovery.
+`EXCLUDE_VENUES` can still disable direct checks for an otherwise allowed venue. Restart the bot after changing `.env`.
+
+Historical records are not deleted. Original frozen picks may still fetch their exact old markets for week-later
+assessment, but these audit-only markets cannot generate new candidates. Existing positions continue to be managed by
+the independent, unfiltered direct-venue engine.
+
+This is **data coverage, not new trading support**: Arcus, Deribit, Lighter and Variational have no direct adapters, and
+Trade.xyz's market mapping still needs confirmation. All existing verification/live gates remain in force.
+
 ### Database-first Zero Delta discovery
+
+Verification finishes slow reference/calendar calls before fetching funding and both execution books. Freshness is
+checked after volatility calculation, and elapsed verification time is included in Zero Delta's age. A missing
+profitability forecast waits for complete evidence; a computed unprofitable forecast still rejects. These timing
+fixes do not relax spread, volatility, profitability or risk limits, or enable shadow/live trading.
 
 `ZERO_DELTA_SOURCE=postgres` uses the owner-provided `marts.fct_coin_exchange_summary` and
 `public.perp_market_data`. The existing Dash source remains available with `ZERO_DELTA_SOURCE=dash`.
 
 - Summary rows are **per coin/venue**: screening ranks their **difference**, not the highest individual APR.
 - Discovery runs at **:05 UTC each hour** (configurable minute), with at most two bounded retry cycles for failures.
-  Waiting selections keep their one-minute watch; existing trades use the independent direct-venue engine.
-- The research ceiling defaults to 30 pairs, with capacity reserved for executable venues. Only their markets and
-  markets required by due frozen selections receive raw-history queries. Final rankings are labelled **best among
-  the validated shortlist**, not an exhaustive raw-history ranking of the market.
+  Waiting candidates keep their watch; existing trades use the independent direct-venue engine.
+- The research ceiling defaults to 30 pairs, with capacity reserved for executable routes and their alternates.
+  Only their markets and markets required by due frozen selections receive raw-history queries. Entry checks use validated pairs from
+  the screened markets only. Final rankings are labelled **best among the validated shortlist**, not an exhaustive
+  raw-history ranking of the market. Dash retains its bounded candidate shortlist per coin.
 - Every raw query includes the indexed base-coin expression, exact exchange/symbol and time bounds. The default
   server statement budget is 12 s, below the owner's 15 s limit; truncated history is rejected. Cached data re-fetches
   its last hour to incorporate corrections. Different raw symbols are never silently combined.
@@ -99,7 +130,7 @@ market window. These are representative observations, not a guarantee for every 
 | Execute | Paired 6 h TWAP, at most $100 per leg per slice, both legs concurrent, hedge repair, idempotent order ids | `app/execution` |
 | Protect | Equity, margin, liquidation, delta, connectivity; 30 % controlled exit, 10 % emergency exit, kill switch | `app/risk` |
 | Account | Funding, fees, slippage estimate and P&L reported separately; full audit trail | `app/accounting`, `app/persistence` |
-| Operate | Health, state, authenticated kill switch, Telegram alerts, restart recovery | `app/api`, `app/workers`, `app/notifications` |
+| Operate | Health, state, authenticated kill switch, Telegram alerts and paper commands, restart recovery | `app/api`, `app/workers`, `app/notifications` |
 | Trade live | Signed order and account clients for Binance, Bybit, MEXC, BloFin and Bitget (USDT-margined perps, one-way mode, market orders), read-only readiness check | `app/exchanges/private`, `app/execution/live.py`, `app/tools/live_check.py` |
 
 Paper mode uses **real market data** and a **simulated account** (fills walk the real order book, with fees,
@@ -223,20 +254,32 @@ stops that) and has one focused view per job. Every view has its own address, so
 
 | View | Address | What it shows |
 |---|---|---|
-| Overview | `#/overview` | status, a one-line summary, 4 headline numbers, the profit curve, open trades, the selected pairs, alerts that need attention |
-| Trades | `#/trades` | every trade (filter All / Open / Closed) and where each trade's profit comes from |
+| Overview | `#/overview` | status, current-mode performance, open trade records, the top three entry routes, and alerts |
+| Trades | `#/trades` | trade records by runtime mode (All / Open / Closed / Not opened) and where each trade's profit comes from |
 | One trade | `#/trades/<id>` | profit breakdown and entry progress, then tabs: **Summary** (timing, prices, funding payments), **Charts** (profit, funding, each account against the 30 % / 10 % exits, long vs short exposure), **Why it opened** (entry checks, 14-day funding), **Activity** (state changes, grouped risk events, orders) |
-| The plan | `#/plan` | Alex's four steps with numbers, the selected pairs and the best in the whole market (with exchanges), the walk-forward check, the track record |
-| Scanner | `#/scanner` | the latest sweep as a funnel, why nothing was traded, alerts, every coin with pairs (searchable) |
-| Market | `#/market` | the strongest funding spreads of the latest sweep (search, "tradable only") |
-| Decisions | `#/decisions` | every live check with its measured values (filter passed / waiting / turned down) |
+| The plan | `#/plan` | **Top tradable plans**: the same top three entry routes as Overview, then all shortlisted routes and their latest checks; separate replay highlights and research track record |
+| Scanner | `#/scanner` | last completed scan, current progress, recorded entry blockers, alerts, and all reported coins with pairs (searchable) |
+| Market | `#/market` | capped 7-day **average** APR ranking and **Entry → Open Trade** for eligible paper routes |
+| Decisions | `#/decisions` | recent exchange checks for all entry candidates, including alternatives (filter passed / waiting / turned down) |
 | Settings | `#/settings` | the rules from the specification, the paper-mode choices, the health of each part |
 
 Open trades show profit "so far" (valued at current prices, before closing costs). If an exchange misses an update,
 the value uses its last price (labelled with its age) and then shows "price unavailable" instead of a wrong number.
-The page is read-only, has a dark and a light theme, works from 390 px phones upwards and loads no external files.
-The same data is available as JSON under `/api/*`. Design rules for adding to the page are in
+Rankings show their publication time in UTC. Exchange check times are separate from provider snapshots. A failed
+dashboard request is labelled and does not stop other panels from updating.
+The monitoring panels are read-only. The dashboard has a dark and a light theme, works from 390 px phones upwards,
+and loads no external files. The same data is available as JSON under `/api/*`. Design rules for adding to the page are in
 `design-system/arbitrage-bot-console/MASTER.md`.
+
+**Manual paper entry:** On the direct `/dashboard#/market`, choose **Open Trade**, confirm the exchanges and
+configured per-leg target, and enter the operator token (`ADMIN_API_TOKEN`). The server checks the exact current
+opportunity with fresh venue data, including the usual profitability, volatility, spread and risk rules. If the
+checks pass, it simulates both legs immediately in a batch of paired orders, using each side's visible depth only
+once. The $100 per-child cap still applies; there is no six-hour wait or delayed retry for manual entry. The usual
+automatic entry schedule is unchanged. Unfinished trades on that coin, a pause, or insufficient/stale data can block
+the request. For an incomplete batch the bot reconciles and unwinds any simulated fills instead of adding exposure
+later. Trades are marked **Manual** and use the normal risk and exit engine. This cannot place live orders.
+The BotHub embed remains monitor-only; use the direct dashboard through a trusted TLS connection or SSH tunnel.
 
 ## Operating it
 
@@ -245,14 +288,16 @@ The same data is available as JSON under `/api/*`. Design rules for adding to th
 | `GET /dashboard` | none | the live dashboard page |
 | `GET /api/performance`, `/api/overview`, `/api/decisions`, `/api/opportunities`, `/api/alerts`, `/api/trades`, `/api/trades/{id}` | none | read-only JSON behind the dashboard |
 | `GET /api/selection`, `/api/selection/track-record` | none | current picks, walk-forward estimates, forward trial status and week-later scores |
+| `GET /api/entry-candidates` | none | actual shortlisted routes and alternatives, latest exchange checks and watch/entry status |
 | `GET /health` | none | component health (database, Zero Delta, scanner, engine) |
 | `GET /state` | none | kill-switch state, active trades, last scan results, which parameters use paper defaults |
+| `POST /admin/manual-paper-entry` | `X-Admin-Token` | attempt the immediate paper hedge for the published `{"opportunity_id": "…"}` |
 | `POST /admin/pause-new-entries` | `X-Admin-Token` | stop new positions, keep managing open ones |
 | `POST /admin/resume-entries` | `X-Admin-Token` | resume (refused while a flatten is latched) |
 | `POST /admin/emergency-flatten` | `X-Admin-Token` | cancel entry work and close every trade with the emergency exit |
 | `POST /admin/clear-emergency-flatten` | `X-Admin-Token` | release the latch (entries stay paused until resumed) |
 
-Bodies are `{"actor": "...", "reason": "..."}`. The admin API is disabled unless `ADMIN_API_TOKEN` is set. Put a TLS
+Kill-switch action bodies are `{"actor": "...", "reason": "..."}`. The admin API is disabled unless `ADMIN_API_TOKEN` is set. Put a TLS
 reverse proxy in front of the API, or use an SSH tunnel; do not expose it directly.
 
 Configure and operate the local controls without copying a token into a command or printing it:
@@ -269,6 +314,27 @@ python -m app.tools.admin clear-flatten --reason "incident resolved"
 ```
 
 The CLI uses the localhost API. Clearing a flatten leaves entries paused; resume is a separate action.
+
+### Open paper trades from Telegram
+
+Use a dedicated bot from [BotFather](https://t.me/BotFather). If its token has been pasted into chat or committed,
+revoke it in BotFather and use the replacement. In the bot's private `.env`, set:
+
+```dotenv
+TELEGRAM_COMMANDS_ENABLED=true
+TELEGRAM_ALLOWED_USER_ID=<your numeric Telegram user ID>
+TELEGRAM_BOT_TOKEN=<replacement token from BotFather>
+```
+
+Restart in **paper mode**, open the bot's private chat, and send `/start` for help or `/open INIT` to attempt an
+entry. There is **no confirmation step**. The command picks the highest-ranked fresh tradable Market pair for
+that exact symbol, checks it immediately, then replies with the paper trade ID and exchanges or the reason it
+didn't open. It never waits for a new scan, bypasses no entry/portfolio checks, and cannot send live orders.
+Expired, replayed, forwarded, edited, group, and other users' messages cannot open trades.
+
+Commands use outbound HTTPS polling; no public webhook is needed. Do not run another poller or webhook on the same
+bot token. Check `telegram_commands` under Settings or `/health` if the bot isn't responding. For optional trade alerts
+as well, set `TELEGRAM_ENABLED=true` and `TELEGRAM_CHAT_ID` separately (your numeric user ID for a private chat).
 
 ### Logs
 
@@ -324,9 +390,9 @@ profit-gated exposure until suitable evidence is available; existing positions r
 confirmation timer also survives restarts. Hourly research replays now stop decayed partial entries rather than
 waiting for full entry; they remain approximate, not book/settlement-level backtests.
 
-The Overview P&L and profit curve show **profit-gated trades only**. Research and combined results remain visible
+The Overview P&L and profit curve show **automatic profit-gated trades only**. Research and combined results remain visible
 separately. `/api/performance.summary` and `.cumulative` retain the combined scope for existing API consumers;
-`.strategy_summary`, `.research_summary`, `.strategy_cumulative`, and `.research_cumulative` are explicit scopes.
+`.strategy_summary`, `.research_summary`, `.manual_summary`, `.strategy_cumulative`, and `.research_cumulative` are explicit scopes.
 Zero-profit records are not losses, and no-fill cancellations do not dilute executed-trade win rates. Incomplete
 open valuations return a null total, not a misleading partial profit. Open trades additionally show an estimated
 immediate-close result when fresh executable depth and fees are available; booked mark-to-market P&L is unchanged.
@@ -336,7 +402,8 @@ immediate-close result when fresh executable depth and fees are available; booke
 Choose `MAX_DAILY_REALIZED_LOSS_USD`, `MAX_CONSECUTIVE_LOSSES`, and `LOSS_REENTRY_COOLDOWN_MINUTES` explicitly before
 live use. They are **unconfigured**, not invented, in paper mode. The daily budget uses net realized results by UTC
 close date; consecutive losses ignore flat records; cooldown applies to the same asset after a loss. Runtime mode
-and research/profit-gated groups are isolated. Configured limits are checked in engine admission and before further
+and shadow/non-shadow groups are isolated; manual paper trades use the same non-shadow limits as automatic paper trades.
+Configured limits are checked in engine admission and before further
 entry slices, never in the exit path. A missing/corrupt ledger blocks new exposure when limits are configured.
 
 After reviewing an incident, an authenticated operator can reset the loss-control observation baseline:

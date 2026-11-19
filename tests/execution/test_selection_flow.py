@@ -1,10 +1,13 @@
-"""The plan end to end: identify all pairs -> select the best -> simulate 7 days -> verify and trade only the selected."""
+"""Highlighted picks, seven-day replay, and verification of eligible entry alternatives."""
 
+import asyncio
 from decimal import Decimal
 
 import pytest
 
 from app.core.clock import ManualClock
+from app.exchanges.base import ExchangeRequestError
+from app.execution.engine import TradeEngine
 from app.persistence.models import Selection, StrategyDecision
 from tests.execution.fakes import FakeSource
 from tests.execution.test_scanner import NOW, FakeZD, Rig, run
@@ -61,8 +64,8 @@ def test_best_pairs_are_selected_with_their_exchanges_and_the_untradable_one_is_
     assert all(p["tradable"] for p in sel["tradable"])
 
 
-def test_only_the_selected_tradable_pairs_are_checked_and_the_best_one_is_traded():
-    r = make_rig(selection_count=2)
+def test_first_pair_to_open_blocks_other_pairs_for_the_same_asset():
+    r = make_rig(selection_count=1, selection_one_per_asset=True)
     rep = r.scan()
     assert rep.pairs_found == 6 and rep.executable_pairs == 3
     assert rep.verified == 1  # A-C ranks first and opens; the same-asset guard stops a second trade this scan
@@ -70,15 +73,162 @@ def test_only_the_selected_tradable_pairs_are_checked_and_the_best_one_is_traded
     assert (trade.long_venue, trade.short_venue) == ("A", "C") and rep.opened == ["arb0001"]
     with r.repo.session() as s:
         decided = {(d.long_venue, d.short_venue) for d in s.query(StrategyDecision)}
-    assert decided == {("A", "C"), ("A", "C")} and ("B", "C") not in decided  # nothing outside the selection was checked
+    assert decided == {("A", "C")}
+    assert r.scanner.watch == []
+    assert not r.scan().opened and len(r.repo.all_trades()) == 1
 
 
-def test_selection_count_limits_how_many_pairs_are_looked_at():
-    r = make_rig(selection_count=1, max_concurrent_trades=1)
+def test_display_limits_do_not_limit_entry_checks():
+    r = make_rig(selection_count=1, selection_one_per_asset=True, max_concurrent_trades=1)
     r.kill.pause("op", "just look")  # verification runs, but nothing is opened
     rep = r.scan()
-    assert len(r.scanner.last_selection["tradable"]) == 1 and rep.verified == 1
+    assert len(r.scanner.last_selection["tradable"]) == 1 and rep.verified == 3
     assert r.scanner.last_selection["tradable"][0]["short"] == "C"
+    assert len(r.scanner.watch) == 3 and not r.repo.all_trades()
+
+
+@pytest.mark.parametrize("failure", ["entry spread", "venue unavailable"])
+def test_failed_top_pair_does_not_block_a_lower_ranked_pair_for_the_same_coin(failure):
+    r = make_rig(selection_count=1, selection_one_per_asset=True)
+    if failure == "entry spread":
+        r.src["A"].mid = D("100.6")  # A-C and A-B fail the locked spread rule, but B-C can enter.
+    else:
+        async def unavailable(*args, **kwargs):
+            raise ExchangeRequestError("A: order book unavailable")
+        r.src["A"].get_order_book = unavailable
+
+    report = r.scan()
+    pick, = r.scanner.last_selection["tradable"]
+    assert (pick["long"], pick["short"]) == ("A", "C")
+    trade, = r.repo.all_trades()
+    assert report.opened == [trade.id] and (trade.long_venue, trade.short_venue) == ("B", "C")
+    assert pick["forward"]["reason"] == "another pair for this coin opened a trade"
+    assert not r.scanner.watch
+    with r.repo.session() as session:
+        decisions = session.query(StrategyDecision).order_by(StrategyDecision.id).all()
+    if failure == "entry spread":
+        assert report.outcomes == {"REJECT": 2, "ENTER": 1}
+        assert any(c["name"] == "negative_spread_within_8h_median_funding" and not c["passed"]
+                   for c in decisions[0].checks)
+    assert (decisions[-1].long_venue, decisions[-1].short_venue, decisions[-1].outcome) == ("B", "C", "ENTERED")
+
+
+def test_watch_rechecks_an_alternative_and_opens_only_one_trade():
+    r = make_rig(selection_count=1, selection_one_per_asset=True)
+    r.src["A"].mid = D("100.6")
+    r.src["B"].candle_closes = []  # B-C first waits because volatility evidence is unavailable.
+    assert not r.scan().opened
+    assert [(p.pair.long_leg.venue_name, p.pair.short_leg.venue_name) for p in r.scanner.watch] == [
+        ("A", "C"), ("A", "B"), ("B", "C")]
+
+    r.src["B"].candle_closes = r.src["C"].candle_closes
+    assert run(r.scanner.recheck_watch()) == 1
+    assert not r.scanner.watch and run(r.scanner.recheck_watch()) == 0
+    trade, = r.repo.all_trades()
+    assert (trade.long_venue, trade.short_venue) == ("B", "C")
+
+
+def test_waiting_watch_pass_does_not_reuse_candidates_replaced_by_a_sweep():
+    r = make_rig()
+    r.kill.pause("op", "collect waiting candidates")
+    r.scan()
+    r.kill.resume("op", "recheck")
+    assert r.scanner.watch
+
+    async def overlap():
+        async with r.scanner._enter_lock:
+            old_watch = asyncio.create_task(r.scanner.recheck_watch())
+            await asyncio.sleep(0)  # let the old watch reach the held lock
+            r.scanner._found, r.scanner.watch = {}, []
+        return await old_watch
+
+    assert run(overlap()) == 0 and not r.repo.all_trades()
+
+
+def test_candidate_that_goes_stale_during_setup_never_creates_a_trade():
+    r = make_rig(selection_count=1, zero_delta_max_age_seconds=15)
+    build = r.engine.provider.build
+
+    async def slow_build(*args):
+        r.clock.advance(seconds=16)
+        return await build(*args)
+
+    r.engine.provider.build = slow_build
+    r.scan()
+    assert not r.repo.all_trades()
+    assert "no longer has valid verification data" in r.scanner.last_selection["tradable"][0]["forward"]["reason"]
+
+
+def test_provider_outage_during_setup_stops_admission_and_clears_the_plan():
+    r = make_rig(selection_count=1)
+    build = r.engine.provider.build
+
+    async def lost_provider(*args):
+        await r.scanner._zd_failure("zero_delta_outage", "provider stopped answering")
+        return await build(*args)
+
+    r.engine.provider.build = lost_provider
+    r.scan()
+    plan = r.scanner.entry_candidates_view()
+    assert not r.repo.all_trades() and not r.scanner.watch
+    assert plan["provider_block"] == "zero_delta_outage" and plan["rows"] == []
+
+
+def test_failed_route_joins_the_other_leg_before_it_tries_the_next_route():
+    r = make_rig(selection_count=1)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    book = r.src["C"].get_order_book
+
+    async def unavailable(*args):
+        await started.wait()
+        raise ExchangeRequestError("A: order book unavailable")
+
+    async def delayed_once(*args):
+        if not started.is_set():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        assert cancelled.is_set()
+        return await book(*args)
+
+    r.src["A"].get_order_book = unavailable
+    r.src["C"].get_order_book = delayed_once
+    r.scan()
+    trade, = r.repo.all_trades()
+    assert cancelled.is_set() and (trade.long_venue, trade.short_venue) == ("B", "C")
+
+
+def test_restart_keeps_alternate_trade_and_rebuilds_entry_candidates_from_fresh_data():
+    r = make_rig(selection_count=1, selection_one_per_asset=True)
+    r.src["A"].mid = D("100.6")
+    assert r.scan().opened == ["arb0001"]
+    run(r.engine.run_once())
+    before = r.repo.orders_for("arb0001")
+    assert len(before) == 2 and {o.venue for o in before} == {"B", "C"}
+
+    restored = TradeEngine(params=r.params, repo=r.repo, clock=r.clock, killswitch=r.kill, notifier=r.notifier,
+                           provider=r.engine.provider)
+    assert run(restored.recover()) == []
+    active = restored.active["arb0001"]
+    assert active.entry_done == 1
+    assert (active.pair.long_leg.venue_name, active.pair.short_leg.venue_name) == ("B", "C")
+    r.scanner.engine = restored
+    r.scanner.restore_highlights()
+    assert r.scanner.last_selection["tradable"][0]["long"] == "A"
+    assert r.scanner.entry_candidates_view()["rows"] == [] and run(r.scanner.recheck_watch()) == 0
+    assert r.scan().verified == 0 and len(r.scanner.entry_candidates_view()["rows"]) == 3
+    assert len(r.repo.all_trades()) == 1
+
+    r.kill.flatten("test", "prove the recovered fallback trade uses its original legs")
+    for _ in range(r.params.emergency_exit_target_seconds + 15):
+        r.clock.advance(seconds=1)
+        run(restored.run_once())
+        if r.repo.get_trade(active.id).state == "CLOSED":
+            break
+    assert r.repo.get_trade(active.id).state == "CLOSED"
+    assert {o.venue for o in r.repo.orders_for(active.id) if o.reduce_only} == {"B", "C"}
 
 
 def test_each_selected_pair_is_simulated_over_the_week_with_costs():

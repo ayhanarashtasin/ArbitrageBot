@@ -8,7 +8,8 @@ pass the live safety checks before any (paper) order.
 Two lists are produced from the same ranking:
   best in the market   the top N of ALL pairs, tradable or not, so it is always clear what the best opportunities are
   best we can trade    the top N of the pairs both of whose venues have an adapter and are different exchanges
-Only the second list can lead to an order.
+Only tradable pairs can lead to an order. The scanner also uses this ranking without a display cap to find
+entry alternatives that aren't in the top N.
 
 Filters (not scores) applied before taking the top N, each switchable:
   one_per_asset       one pair per coin, so three picks are three different opportunities (not one short leg paired
@@ -32,7 +33,7 @@ APR = Decimal(8760)
 
 def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[str], min_volume: Decimal,
                    count: int, source_for_venue: Callable) -> list[dict]:
-    """Provisional pair spreads. Half the budget is reserved for executable venues; diversify before backfill."""
+    """Provisional pair spreads. Reserve half the budget for executable routes, including alternatives."""
     grouped = {}
     for m in batch.markets:
         if m.coin not in excluded and (assets is None or m.coin in assets) and m.avg_volume_usd > min_volume:
@@ -58,7 +59,16 @@ def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[s
             seen.add(r["asset"])
         return first + rest
 
-    tradable = diversified([p for p in candidates if p["executable"]])[:count // 2]
+    executable = diversified([p for p in candidates if p["executable"]])
+    reserved = count // 2
+    # If every slot goes to a different coin, alternatives never get their history validated. Give the leading
+    # executable coins space for a fallback, then use any unclaimed slots to diversify as before.
+    backup_slots = reserved // 2
+    primary = executable[:reserved - backup_slots]
+    remaining = executable[len(primary):]
+    primary_assets = {p["asset"] for p in primary}
+    backups = diversified([p for p in remaining if p["asset"] in primary_assets])[:backup_slots]
+    tradable = (primary + backups + [p for p in remaining if p not in backups])[:reserved]
     out, keys = [], set()
     for p in tradable + diversified(candidates):
         key = (p["asset"], p["long_exchange"], p["short_exchange"])

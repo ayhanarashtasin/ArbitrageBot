@@ -154,7 +154,7 @@ def configure_logging(settings: LogSettings | None = None) -> Path | None:
             root.removeHandler(old)
 
     console = logging.StreamHandler(sys.stderr)
-    console.setFormatter(UTCFormatter(FORMAT))
+    console.setFormatter(_MaskedFormatter(FORMAT))
     console.addFilter(_Console(console_level))
     try:  # a coin name such as 牛来 must not turn into a "Logging error" block on a narrow console encoding
         sys.stderr.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]

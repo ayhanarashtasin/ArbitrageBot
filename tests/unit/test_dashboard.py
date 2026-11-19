@@ -80,6 +80,59 @@ def test_overview_after_a_rejecting_scan_explains_why():
     assert opp["positive_ratio"] == 1.0
 
 
+def test_scanner_can_search_all_reported_coins_and_health_distinguishes_advisories():
+    from app.workers.scanner import ScanReport
+
+    rig = Rig()
+    rig.scanner.last_report = {f"COIN{i:02d}": ScanReport(f"COIN{i:02d}", pairs_found=1) for i in range(28)}
+    c, rt = make(rig)
+    rt.health.mark("engine", True)
+    rt.health.mark("venue:L/S", False, "optional venue not answering", critical=False)
+    overview = c.get("/api/overview").json()
+    assert overview["health_ok"] and overview["health"]["venue:L/S"]["critical"] is False
+    assert len(overview["scans"]) == 24 and overview["scan_rows_total"] == 28
+    scan = c.get("/api/overview?all_scans=true").json()
+    assert len(scan["scans"]) == 28 and scan["scans"]["COIN27"]["pairs"] == 1
+    assert scan["locked"]["controlled_exit_minutes"] == 180 and scan["locked"]["emergency_exit_seconds"] == 60
+    assert scan["limits"]["shadow_paper_enabled"] is False
+    rt.health.mark("engine", False)
+    assert not c.get("/api/overview").json()["health_ok"]
+
+
+def test_market_timestamp_is_not_replaced_by_an_outage():
+    from app.providers.zerodelta import ZeroDeltaAuthError
+
+    rig = Rig()
+    rig.scan()
+    c, _ = make(rig)
+    before = c.get("/api/opportunities").json()
+    assert before["at"] and before["metric"] == "mean" and before["pairs"]
+    rig.clock.advance(minutes=3)
+    rig.zd.error = ZeroDeltaAuthError(401)
+    rig.scan()
+    after = c.get("/api/opportunities").json()
+    assert after["provider_block"] == "zero_delta_auth_failure"
+    assert after["at"] == before["at"] and after["pairs"] == before["pairs"]
+    assert c.get("/api/entry-candidates").json()["top"] == []
+
+
+def test_decisions_use_saved_limits_and_do_not_call_missing_evidence_a_disagreement():
+    rig = Rig()
+    checks = [
+        {"name": "long_funding_reference_available", "value": "missing", "limit": "same period", "passed": False},
+        {"name": "long_funding_rate_matches", "value": "n/a", "limit": "<= 0.00002", "passed": False},
+        {"name": "low_vol_score", "value": "80", "limit": "<= 43", "passed": False},
+    ]
+    rig.repo.add_decision(asset="BTC", long_venue="L", short_venue="S", outcome="REJECT",
+                          checks=checks, metrics={"low_vol_score": "80"})
+    c, _ = make(rig)
+    d, = c.get("/api/decisions").json()
+    assert d["id"] and d["low_vol_limit"] == "<= 43"
+    assert len(d["checks"]) == 3  # original evidence remains visible
+    blockers = [r["check"] for r in c.get("/api/overview").json()["top_blockers"]]
+    assert "long_funding_reference_available" in blockers and "long_funding_rate_matches" not in blockers
+
+
 def test_trade_lifecycle_appears_in_the_api():
     rig = Rig()
     rig.scan()
@@ -98,6 +151,7 @@ def test_trade_lifecycle_appears_in_the_api():
     assert len(d["equity"]) >= 2 and d["equity"][0]["long_ratio"] is not None
     assert d["decision"]["outcome"] == "ENTER"
     assert d["timeline"][-1]["detail"]["to"] == "ENTERING"
+    assert d["run_mode"] == "paper" and d["is_open"]
 
     rig.kill.flatten("op", "test")  # close it and check the P&L section fills in
     for _ in range(120):
@@ -107,6 +161,7 @@ def test_trade_lifecycle_appears_in_the_api():
             break
     d = c.get("/api/trades/arb0001").json()
     assert d["state"] == "CLOSED" and d["pnl"]["total_realized_pnl"] is not None
+    assert not d["is_open"]
     assert d["exit"]["mode"] == "emergency" and d["risk_events"][0]["action"] == "EMERGENCY_EXIT"
     o = c.get("/api/overview").json()
     assert o["closed_trades"] == 1 and o["open_trades"] == 0 and o["closed_pnl_usd"] != "0"
@@ -316,18 +371,62 @@ def test_timing_says_how_long_entry_hold_and_exit_took():
     c, _ = make(rig)
     t = c.get("/api/trades").json()[0]["timing"]
     assert t["entry_done"] is False and t["hold_seconds"] is None  # still opening
+    assert t["entry_in_progress"] and c.get("/api/performance").json()["strategy_summary"]["avg_entry_seconds"] is None
     run_to_hedged(rig)
     t = c.get("/api/trades").json()[0]["timing"]
     assert t["entry_done"] is True
     # 5 slices spaced 72 minutes apart: the last one is due 4 x 72 = 288 min after the first
     assert 280 * 60 <= t["entry_seconds"] <= 400 * 60  # the test steps every 75 min, so it is noticed at the next step
     assert t["hold_seconds"] is not None and t["exit_seconds"] is None
+    assert c.get("/api/performance").json()["strategy_summary"]["avg_hold_seconds"] is None
     close_trade(rig)
     row = c.get("/api/trades").json()[0]
     t = row["timing"]
     assert t["exit_seconds"] is not None and t["exit_seconds"] < 300  # emergency exit: about a minute or two
     assert t["total_seconds"] == pytest.approx(t["entry_seconds"] + t["hold_seconds"] + t["exit_seconds"], abs=1)
     assert row["return_pct"] is not None and row["annualized_return_pct"] is not None
+
+
+def test_dashboard_does_not_invent_returns_or_mix_live_and_paper_headlines():
+    rig = Rig()
+    now = rig.clock.now()
+    pnl = {"total_realized_pnl": "5", "funding_pnl": "6", "hedge_trading_pnl": "0",
+           "fees": "1", "slippage_estimate": "0"}
+    for trade_id, mode, state in (("old-live", "live", "CLOSED"), ("old-paper", "paper", "CLOSED"),
+                                  ("skipped", "paper", "DATA_INSUFFICIENT")):
+        rig.repo.create_trade(id=trade_id, asset="BTC", run_mode=mode, long_venue="L", short_venue="S",
+                              long_symbol="BTCUSDT", short_symbol="BTCUSDT", state=state,
+                              opened_at=now - timedelta(hours=2), closed_at=now,
+                              target_notional_per_leg=D(500), leverage=D(4), pnl=pnl if state == "CLOSED" else None)
+    rig.clock.advance(days=1)
+    c, _ = make(rig)
+    rows = {r["id"]: r for r in c.get("/api/trades").json()}
+    assert rows["old-paper"]["timing"]["total_seconds"] == 7200
+    assert rows["old-paper"]["return_pct"] is None and rows["skipped"]["timing"]["entry_seconds"] is None
+    assert not any(r["is_open"] for r in rows.values())
+    perf = c.get("/api/performance").json()
+    assert perf["included_modes"] == ["live", "paper"]
+    assert perf["summary"]["net_pnl_total"] == 10 and perf["mode_summary"]["net_pnl_total"] == 5
+    assert perf["strategy_summary"]["net_pnl_total"] == 5 and perf["strategy_summary"]["return_on_notional_pct"] is None
+
+
+def test_trade_details_use_recorded_fills_funding_roles_and_report_missing_values():
+    rig = Rig()
+    rig.scan()
+    asyncio.run(rig.engine.run_once())
+    rig.repo.record_slice("arb0001", "entry", 1, D(100), "PARTIAL_OR_FAILED")
+    now = rig.clock.now()
+    for venue, age, payment in (("S", 1, D("-0.4")), ("L", 2, D("0.1")), ("unknown", 0, None)):
+        rig.repo.add_funding_payment("arb0001", venue, "BTCUSDT", now - timedelta(minutes=age),
+                                     D("0.01"), D(100), D(0), payment)
+    c, _ = make(rig)
+    detail = c.get("/api/trades/arb0001").json()
+    assert detail["entry_progress"] == {"planned": 5, "processed": 2, "filled": 1}
+    assert [f["leg"] for f in detail["funding"]] == ["long", "short", None]
+    assert detail["funding_totals"] == {"recorded": 2, "unknown": 1, "net_usd": -0.3}
+    assert [r["total"] for r in detail["funding_cumulative"]] == [0.1, -0.3]
+    assert all(row["time_kind"] == "fill" for row in detail["orders"])
+    assert detail["entry_snapshot"]["median_funding_apr_pct"] == pytest.approx(262.8)
 
 
 def test_trade_detail_reports_entry_and_exit_prices_per_leg():
@@ -372,8 +471,63 @@ def test_selection_survives_a_restart_from_the_database():
 def test_selection_is_empty_before_the_first_scan_and_the_page_has_the_plan_section():
     c, _ = make(Rig())
     assert c.get("/api/selection").json() == {}
+    assert c.get("/api/entry-candidates").json()["rows"] == []
     html = c.get("/dashboard").text
     assert "identify, select, simulate" in html and "/api/selection" in html and "renderPlan" in html
+    assert "Top tradable plans" in html and "/api/entry-candidates" in html
+
+
+def test_plan_candidates_show_checked_alternates_and_the_actual_trade_not_just_the_top_pick():
+    from tests.execution.test_selection_flow import make_rig
+    rig = make_rig(selection_count=1, selection_one_per_asset=True)
+    rig.src["A"].mid = D("100.6")
+    rig.scan()
+    c, _ = make(rig)
+    highlights = c.get("/api/selection").json()["tradable"]
+    assert [(r["long"], r["short"]) for r in highlights] == [("A", "C")]
+
+    response = c.get("/api/entry-candidates")
+    assert response.status_code == 200 and TOKEN not in response.text
+    snap = response.json()
+    rows = snap["rows"]
+    assert [(r["long"], r["short"], r["check"]["outcome"]) for r in rows] == [
+        ("A", "C", "REJECT"), ("A", "B", "REJECT"), ("B", "C", "ENTER")]
+    assert rows[0]["forward"]["status"] == "active"
+    assert rows[2]["forward"]["trade_id"] == "arb0001" and not any(r["watching"] for r in rows)
+    assert snap["top"] == rows  # same three routes supplied to the Overview and The plan
+    assert all("pair" not in r and "simulation" not in r for r in rows)
+
+
+def test_plan_candidate_check_timestamp_advances_even_if_audit_outcome_is_unchanged():
+    rig = Rig(closes=wild_closes())
+    rig.scan()
+    c, _ = make(rig)
+    before, = c.get("/api/entry-candidates").json()["rows"]
+    assert before["watching"] and before["check"]["outcome"] == "WAIT"
+    rig.clock.advance(minutes=1)
+    assert asyncio.run(rig.scanner.recheck_watch()) == 0
+    after, = c.get("/api/entry-candidates").json()["rows"]
+    assert after["watching"] and after["check"]["at"] > before["check"]["at"]
+    assert len(c.get("/api/decisions").json()) == 1
+
+
+def test_market_average_ranking_is_independent_of_the_plans_median_filter():
+    from tests.execution.test_selection_flow import make_rig
+    rig = make_rig(selection_metric="median", selection_count=1)
+    original = rig.scanner._candidate_pairs
+
+    def with_spiky_leader(*args):
+        pairs, earlier = original(*args)
+        return [p.model_copy(update={"stats": p.stats.model_copy(update={"median": D(0)})})
+                if (p.long_leg.venue_name, p.short_leg.venue_name) == ("A", "X") else p for p in pairs], earlier
+
+    rig.scanner._candidate_pairs = with_spiky_leader
+    rig.scan()
+    c, _ = make(rig)
+    market = c.get("/api/opportunities").json()["pairs"]
+    assert (market[0]["long"], market[0]["short"], market[0]["mean_apr"]) == ("A", "X", 400)
+    highlight = c.get("/api/selection").json()["overall"][0]
+    assert (highlight["long"], highlight["short"]) == ("B", "X")
 
 
 def test_a_trial_that_closed_before_the_current_selection_is_history_not_the_picks_result():

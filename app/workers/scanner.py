@@ -2,15 +2,15 @@
 
 IDENTIFY  every coin Zero Delta lists: all possible pairs with their 1-week funding (>= 7 complete days, > $5M volume).
           14 days of hourly history are kept: the trailing 7 rank the pairs, the 7 before them test the selection rule.
-SELECT    the best 1-3 pairs across all coins (one pair per coin), ranked on the 7-day mean edge, with the exchange of
-          each leg; the pair's edge must still be positive now; stocks inside the earnings blackout are never traded.
+SELECT    highlight the best pairs for display and replay (one per coin by default), ranked by the configured 7-day
+          mean or median edge, with the exchange of each leg.
 SIMULATE  each pick is replayed through the bot's own rules (6 h TWAP, $100 slices, fees, 4x accounts, the 30 % and 10 %
           equity exits, the normal exit). The same selection is also run as it would have been a week ago and replayed
           on the following week (walk-forward): the honest test of whether picking this way makes money.
-VERIFY    only the selected tradable pairs go to direct-venue checks (executable prices, 8 h median-funding spread,
-          earnings, equal sizing, Zero Delta cross-check). ENTER opens a paper trade: the forward simulation.
-WATCH     selected pairs that are waiting (usually for low volatility) are re-checked every minute until they enter or
-          the next sweep replaces them.
+VERIFY    check eligible tradable candidates from the validated shortlist in rank order, including alternatives for
+          the same coin. All direct-venue and admission checks still apply; at most one trade can open per coin.
+WATCH     re-check waiting candidates on the watch cadence until a trade opens for their coin or a new sweep replaces
+          them.
 
 A Zero Delta failure stops NEW opportunity generation and raises an alert; it never touches open trades,
 which the engine manages from the venues alone (sections 6, 38).
@@ -20,18 +20,19 @@ import asyncio
 import logging
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
-from dataclasses import replace
+from uuid import uuid4
 
 from app.core.clock import Clock
 from app.core.config import ZeroDeltaSettings
 from app.core.trading_config import DEFAULT_PAPER_FEE_BPS, PAPER_FEES_BPS, ResolvedParams
-from app.domain.market import InstrumentMeta
+from app.domain.market import FundingInfo, InstrumentMeta, OrderBook
 from app.exchanges.base import ExchangeAdapter, ExchangeError
 from app.exchanges.registry import binding_for, is_excluded
-from app.execution.engine import STALE_BOOK_RETRY_SECONDS, TradeEngine
+from app.execution.engine import STALE_BOOK_RETRY_SECONDS, ActiveTrade, TradeEngine
+from app.execution.instant_entry import plan_instant_entry
 from app.execution.venue_provider import UnsupportedVenue
 from app.market_data.earnings import CRYPTO, EarningsCalendar, asset_class
 from app.market_data.volatility import VolScore, candles_needed, low_vol_score
@@ -41,6 +42,7 @@ from app.persistence.repository import DB_OUTAGE_ERRORS, Repository, selection_k
 from app.providers.zerodelta import ZeroDeltaAuthError, ZeroDeltaError, ZeroDeltaProvider, ZeroDeltaRateLimitError
 from app.providers.zerodelta.models import AssetAnalysis
 from app.providers.zerodelta.provider import MAX_HOURLY_DAYS
+from app.providers.zerodelta.venues import VenueAllowlist
 from app.strategy.instruments import parse_market_identifier
 from app.strategy.pairs import PairAnalytics, generate_pairs
 from app.strategy.selection import Pick, rank, select, why_not_tradable, screen_summary
@@ -55,6 +57,7 @@ WEEK = timedelta(days=7)
 HISTORY_KEEP_DAYS = MAX_HOURLY_DAYS  # 14: the chart's whole hourly window
 KEEP_TOP_PER_ASSET = 15  # candidate pairs kept per coin after a sweep: bounds memory across ~450 coins
 KEEP_TRADABLE_PER_ASSET = 5  # plus the best tradable ones, which may rank lower than the top 15
+MARKET_DISPLAY_LIMIT = 60  # top by 7-day average, independent of the entry ranking metric
 MAX_CONSECUTIVE_ERRORS = 5  # this many Zero Delta errors in a row abort the sweep as an outage
 HOURLY_BARS = HISTORY_KEEP_DAYS * 24 + 4  # hourly candles fetched per picked coin for the simulation
 # Zero Delta venues that list stocks and other TradFi contracts: a coin on one of them is checked for earnings
@@ -64,7 +67,7 @@ TRADFI_VENUE_HINTS = frozenset({"Trade.xyz", "Ondo Perps", "Ligher on RH"})
 PRICE_SOURCES = ("Binance USDT", "Bybit USDT", "Hyperliquid", "OKX", "Gate", "MEXC USDT", "BloFin USDT", "Bitget")
 
 
-# A pick that fails a check which cannot change within hours is set aside, so the next best pair takes its slot.
+# A pair that fails a check which cannot change within hours is set aside instead of being watched.
 # Live 2026-10-02: ONE (Binance and OKX list two different coins under that ticker, prices 7 % apart) was the top
 # tradable pick of every sweep for days and failed legs_track_same_underlying every time, wasting one of three slots.
 PERMANENT_CHECKS = frozenset({"legs_track_same_underlying"})
@@ -92,6 +95,18 @@ def _failure_text(exc: BaseException) -> str:
     return str(exc) if isinstance(exc, ZeroDeltaError) else type(exc).__name__
 
 
+async def _read_together(*reads):
+    """One route at a time: cancel and join its companion read when a leg fails."""
+    tasks = [asyncio.create_task(read) for read in reads]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 @dataclass
 class ScanReport:
     asset: str
@@ -106,8 +121,9 @@ class ScanReport:
     scanned_at: str | None = None  # ISO time of this scan
     zero_delta_eligible_markets: int = 0
     total_markets: int = 0
-    top_pairs: list[dict] = field(default_factory=list)  # best pairs by 7-day mean edge, for display only
+    top_pairs: list[dict] = field(default_factory=list)  # best pairs by 7-day mean edge
     market_validation: list[dict] = field(default_factory=list)
+    market_routes: dict[tuple, "_MarketRoute"] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -122,6 +138,20 @@ class _Kept:
     source_time: datetime | None = None
 
 
+@dataclass(frozen=True)
+class _MarketRoute:
+    pair: PairAnalytics
+    provider_time: datetime
+    histories: dict
+    asset_class: str = CRYPTO
+
+
+class ManualEntryRejected(RuntimeError):
+    def __init__(self, message: str, *, checks: list[str] | None = None):
+        super().__init__(message)
+        self.checks = checks or []
+
+
 class Scanner:
     def __init__(self, *, params: ResolvedParams, zd_settings: ZeroDeltaSettings, zd: ZeroDeltaProvider | None,
                  source_for_venue: Callable[[str], ExchangeAdapter | None], repo: Repository, engine: TradeEngine,
@@ -129,11 +159,12 @@ class Scanner:
                  execution_venue: Callable[[str], bool] | None = None,
                  excluded_venues: frozenset[str] = frozenset()):
         self.params, self.zd_settings, self.zd = params, zd_settings, zd
-        # Market data: every venue with a public adapter, except EXCLUDE_VENUES. An excluded venue is never selected,
+        # Market data: allowlisted venues with a public adapter, except EXCLUDE_VENUES. Others are never selected,
         # verified or read for prices; trades already open on it stay with the engine, which has its own lookup.
         self.excluded_venues = excluded_venues
-        self._source_for = source_for_venue if not excluded_venues else (
-            lambda venue: None if is_excluded(venue, excluded_venues) else source_for_venue(venue))
+        self._venue_allowed = VenueAllowlist(zd_settings.allowed_venues)
+        self._source_for = lambda venue: (
+            source_for_venue(venue) if self._venue_allowed(venue) and not is_excluded(venue, excluded_venues) else None)
         # Live mode: only venues with credentials that passed their readiness check can be TRADED. None = paper mode,
         # where every venue with an adapter can be traded on paper.
         self.execution_venue = execution_venue
@@ -144,11 +175,19 @@ class Scanner:
         self.last_report: dict[str, ScanReport] = {}
         self.last_selection: dict = {}
         self.last_top_pairs: list[dict] = []  # best pairs across every coin, for display
+        self.last_market_at: str | None = None
+        self.last_market_partial = False
+        self._market_routes: dict[str, _MarketRoute] = {}  # exact routes from the published Market table only
+        self._manual_entry_lock = asyncio.Lock()  # don't pile manual venue checks on top of each other
         self.sweep: dict = {}  # totals of the latest sweep
         self.progress: dict = {"running": False, "done": 0, "total": 0}
         self._known_assets: list[str] = []
-        self.watch: list[Pick] = []  # selected tradable pairs still waiting to enter
+        self.watch: list[Pick] = []  # tradable candidates still waiting to enter
         self._watch_seen: dict[tuple, tuple] = {}  # pair key -> (outcome, reasons) last recorded
+        self._entry_status: dict[tuple, dict] = {}  # includes alternatives that may become dashboard picks
+        self._entry_routes: dict[tuple, dict] = {}  # compact rows for the current sweep, not replay data
+        self._entry_checks: dict[tuple, dict] = {}  # latest check even when its audit outcome is unchanged
+        self._entry_at: str | None = None
         self._found: dict = {}
         self._earnings_block: dict[str, str] = {}
         self._asset_class: dict[str, str] = {}
@@ -158,11 +197,11 @@ class Scanner:
         self._mismatch_sweeps: dict[tuple, int] = {}  # pair key -> sweeps in a row whose verification was a mismatch
         self._recorded_this_sweep: set[tuple] = set()  # (kind, asset, long, short) already saved by this sweep
         self._evidence_saved_this_sweep: set[tuple] = set()  # (asset, long, short) whose evidence is saved
-        self._enter_lock = asyncio.Lock()  # the sweep and the watch never open the same pair twice
+        self._enter_lock = asyncio.Lock()  # publish a shortlist and admit trades without racing the watch
         self.discovery: dict = {}
         self._db_markets: dict[str, set[str]] = {}
         self._db_symbols: dict[str, dict[str, str]] = {}
-        self._db_candidate_assets: set[str] = set()
+        self._db_candidate_markets: dict[str, set[str]] = {}  # excludes markets loaded only for frozen-pick assessment
         self._excluded_assets: set[str] = set()
         self._funding_estimates: dict[tuple[str, str], deque] = {}
         # Set when the bot is shutting down. A sweep then fetches no more coins and opens no trade: a sweep takes
@@ -181,6 +220,11 @@ class Scanner:
         try:
             kwargs = {"exchanges": sorted(self._db_markets.get(asset, set())),
                       "symbols": self._db_symbols.get(asset)} if self.database_source else {}
+            if not self.database_source and self.zd_settings.allowed_venues:
+                extra = sorted({venue for saved in getattr(self, "_due_selections", []) if saved.asset == asset
+                                for venue in (saved.long_venue, saved.short_venue) if not self._venue_allowed(venue)})
+                if extra:
+                    kwargs = {"exchanges": extra}  # audit old picks without widening new-candidate selection
             analysis = await self.zd.fetch_asset(asset, keep_days=HISTORY_KEEP_DAYS, **kwargs)
         except ZeroDeltaAccessError as exc:
             return None, "access", str(exc)
@@ -207,6 +251,8 @@ class Scanner:
 
     async def _zd_failure(self, kind: str, message: str) -> None:
         self.watch = []
+        self._clear_entry_candidates()
+        self._market_routes.clear()
         self.repo.add_provider_event(kind.upper(), message)
         if self.health:
             self.health.mark("zero_delta", False, kind, stale_after=scan_stale_seconds(self.params))
@@ -248,13 +294,9 @@ class Scanner:
         meta: InstrumentMeta = await adapter.resolve_symbol(inst.base, inst.quote, inst.settle)
         return meta, await adapter.get_closed_candles(meta.symbol, "1m", candles_needed(self.params))
 
-    async def _snapshot(self, adapter: ExchangeAdapter, meta: InstrumentMeta) -> LegData:
-        funding, book = await asyncio.gather(adapter.get_funding_info(meta.symbol), adapter.get_order_book(meta.symbol))
-        key = (adapter.name, meta.symbol)
-        estimates = self._funding_estimates.setdefault(key, deque(maxlen=512))
-        estimates.append(funding)
-        while len(self._funding_estimates) > 64:
-            self._funding_estimates.pop(next(iter(self._funding_estimates)))
+    async def _reference_data(self, adapter: ExchangeAdapter, meta: InstrumentMeta
+                              ) -> tuple[Decimal, bool, tuple[tuple[datetime, Decimal], ...]]:
+        """Fees and settlement history may be slow. Finish them on BOTH legs before capturing execution data."""
         fee, verified = self._leg_fee(adapter)
         try:
             schedule = await adapter.get_fee_schedule(meta.symbol)
@@ -266,35 +308,57 @@ class Scanner:
             schedule = await live_fees(adapter.name, meta)
             if schedule is not None and schedule.verified:
                 fee, verified = schedule.taker_fraction, True
-        settled = None
         history = []
         try:  # the venue's last SETTLED rate: what Zero Delta shows, for the cross-check
             history = await adapter.get_funding_history(meta.symbol, 3)
-            if history and funding.interval_hours:
-                settled = history[-1][1] / funding.interval_hours
         except (ExchangeError, ValueError) as exc:
             log.info("no settled funding for %s on %s: %s", meta.symbol, adapter.name, exc)
-        return LegData(meta=meta, funding=funding, book=book, taker_fee=fee, fee_verified=verified,
-                        settled_rate_per_hour=settled, settled_history=tuple(history), predicted_history=tuple(estimates))
+        return fee, verified, tuple(history)
 
-    async def verify_pair(self, pair: PairAnalytics, zd_age_seconds: float | None = 0.0) -> Decision | None:
+    def _snapshot(self, adapter: ExchangeAdapter, meta: InstrumentMeta, funding: FundingInfo, book: OrderBook,
+                  reference: tuple[Decimal, bool, tuple[tuple[datetime, Decimal], ...]]) -> LegData:
+        fee, verified, history = reference
+        key = (adapter.name, meta.symbol)
+        estimates = self._funding_estimates.setdefault(key, deque(maxlen=512))
+        estimates.append(funding)
+        while len(self._funding_estimates) > 64:
+            self._funding_estimates.pop(next(iter(self._funding_estimates)))
+        settled = history[-1][1] / funding.interval_hours if history and funding.interval_hours else None
+        return LegData(meta=meta, funding=funding, book=book, taker_fee=fee, fee_verified=verified,
+                       settled_rate_per_hour=settled, settled_history=history, predicted_history=tuple(estimates))
+
+    async def _verification_data(self, pair: PairAnalytics, *, fallback_class: str | None = None
+                                 ) -> tuple[LegData, LegData, VolScore, str | None] | None:
         long_src, short_src = self._source_for(pair.long_leg.venue_name), self._source_for(pair.short_leg.venue_name)
         if long_src is None or short_src is None:
             return None
         try:
-            # Phase 1: slow data for both legs. Phase 2: funding and order books for both legs TOGETHER and LAST,
-            # so neither book has aged while the other leg was still loading (they are judged for freshness).
-            (long_meta, long_c), (short_meta, short_c) = await asyncio.gather(
+            # Slow data must finish globally, not just on one leg, before funding and execution quotes are captured.
+            (long_meta, long_c), (short_meta, short_c) = await _read_together(
                 self._prepare(long_src, pair.long_leg), self._prepare(short_src, pair.short_leg))
-            long_data, short_data = await asyncio.gather(self._snapshot(long_src, long_meta),
-                                                         self._snapshot(short_src, short_meta))
+            long_ref, short_ref = await _read_together(self._reference_data(long_src, long_meta),
+                                                       self._reference_data(short_src, short_meta))
+            block = self._earnings_block.get(pair.asset)
+            if self.earnings is not None:
+                cls = asset_class([long_meta.underlying_type, short_meta.underlying_type])
+                if cls == CRYPTO:
+                    cls = fallback_class or self._asset_class.get(pair.asset, cls)
+                block = await self.earnings.blackout(pair.asset, cls)
+            lf, sf = await _read_together(long_src.get_funding_info(long_meta.symbol),
+                                         short_src.get_funding_info(short_meta.symbol))
+            lb, sb = await _read_together(long_src.get_order_book(long_meta.symbol),
+                                         short_src.get_order_book(short_meta.symbol))
+            vol: VolScore = low_vol_score(long_c, short_c, rv_window=self.params.rv_window_minutes,
+                                          basis_window=self.params.basis_vol_window_minutes,
+                                          min_observations=self.params.vol_min_observations, now=self.clock.now())
             limit = self.params.max_market_data_age_ms
-            if max(long_data.book.age_ms(self.clock.now()), short_data.book.age_ms(self.clock.now())) > limit:
+            if max(lb.age_ms(self.clock.now()), sb.age_ms(self.clock.now())) > limit:
                 # one retry of both books: a cached or quiet snapshot often looks old while the next reply is fresh
                 await self.clock.sleep(STALE_BOOK_RETRY_SECONDS)
-                lb, sb = await asyncio.gather(long_src.get_order_book(long_meta.symbol),
-                                              short_src.get_order_book(short_meta.symbol))
-                long_data, short_data = replace(long_data, book=lb), replace(short_data, book=sb)
+                lb, sb = await _read_together(long_src.get_order_book(long_meta.symbol),
+                                             short_src.get_order_book(short_meta.symbol))
+            long_data = self._snapshot(long_src, long_meta, lf, lb, long_ref)
+            short_data = self._snapshot(short_src, short_meta, sf, sb, short_ref)
         except (ExchangeError, UnsupportedVenue, ValueError) as exc:  # ValueError: an adapter refused an argument;
             # one pair must never abort the verification of the others (a Bybit candle cap once did exactly that)
             log.warning("verification of %s/%s failed: %s", pair.long_leg.venue_name, pair.short_leg.venue_name, exc)
@@ -306,17 +370,112 @@ class Scanner:
             self.health.mark(f"venue:{pair.long_leg.venue_name}/{pair.short_leg.venue_name}", True,
                              "direct venue data fetched successfully", expire_after=scan_stale_seconds(self.params),
                              critical=False)
-        vol: VolScore = low_vol_score(long_c, short_c, rv_window=self.params.rv_window_minutes,
-                                      basis_window=self.params.basis_vol_window_minutes,
-                                      min_observations=self.params.vol_min_observations, now=self.clock.now())
-        block = self._earnings_block.get(pair.asset)
-        if self.earnings is not None:
-            cls = asset_class([long_meta.underlying_type, short_meta.underlying_type])
-            if cls == CRYPTO:
-                cls = self._asset_class.get(pair.asset, cls)
-            block = await self.earnings.blackout(pair.asset, cls)
+        return long_data, short_data, vol, block
+
+    async def verify_pair(self, pair: PairAnalytics, zd_age_seconds: float | None = 0.0) -> Decision | None:
+        started_at = self.clock.now()
+        evidence = await self._verification_data(pair)
+        if evidence is None:
+            return None
+        long_data, short_data, vol, block = evidence
+        if zd_age_seconds is not None:
+            zd_age_seconds += max(0.0, (self.clock.now() - started_at).total_seconds())
         return evaluate_entry(pair, long_data, short_data, vol, self.params, now=self.clock.now(),
-                              zero_delta_age_seconds=zd_age_seconds, earnings_block=block)
+                               zero_delta_age_seconds=zd_age_seconds, earnings_block=block)
+
+    def _require_manual_paper(self) -> None:
+        if self.params.run_mode != "paper" or not self.engine.supports_manual_paper:
+            raise ManualEntryRejected("Manual entry is available only in paper mode.")
+        if self.stopping or self._zd_alerted:
+            raise ManualEntryRejected("New trades are blocked while discovery is unavailable.")
+
+    def _market_route_current(self, opportunity_id: str, route: _MarketRoute) -> bool:
+        age = (self.clock.now() - route.provider_time).total_seconds()
+        return (not self.stopping and not self._zd_alerted and self._market_routes.get(opportunity_id) is route
+                and 0 <= age <= self.params.zero_delta_max_age_seconds and self._tradable(route.pair))
+
+    async def open_coin_paper(self, asset: str, *, user_id: int, update_id: int) -> ActiveTrade:
+        """Resolve a Telegram symbol to the highest-ranked fresh, supported route already published in Market."""
+        self._require_manual_paper()
+        for opportunity_id, route in self._market_routes.items():  # publication order is the Market ranking
+            if route.pair.asset == asset and self._market_route_current(opportunity_id, route):
+                return await self.open_market_paper(opportunity_id, request={
+                    "source": "telegram", "user_id": user_id, "update_id": update_id})
+        raise ManualEntryRejected(f"No fresh tradable Market pair for {asset}. No trade was queued.")
+
+    async def open_market_paper(self, opportunity_id: str, *, request: dict | None = None) -> ActiveTrade:
+        """Revalidate the exact published pair and attempt it now, independently of the auto-entry queue."""
+        self._require_manual_paper()
+        if self._manual_entry_lock.locked():
+            raise ManualEntryRejected("Another manual paper entry is being checked. Try again when it finishes.")
+        async with self._manual_entry_lock:
+            return await self._open_market_paper(opportunity_id, request or {"source": "dashboard"})
+
+    async def _open_market_paper(self, opportunity_id: str, request: dict) -> ActiveTrade:
+        route = self._market_routes.get(opportunity_id)
+        if route is None:
+            raise ManualEntryRejected("This opportunity is no longer in the current Market snapshot. Refresh Market.")
+        pair = route.pair
+
+        def age() -> float:
+            return (self.clock.now() - route.provider_time).total_seconds()
+
+        def eligible() -> bool:
+            return self._market_route_current(opportunity_id, route)
+
+        if not eligible():
+            raise ManualEntryRejected("The opportunity is stale or one of its exchanges is no longer available.")
+        if not self.engine.kill.entries_allowed:
+            raise ManualEntryRejected("New entries are paused by the kill switch.")
+        if self.engine.blocked():
+            raise ManualEntryRejected("New trades are blocked. Check the dashboard status.")
+        if any(t.asset == pair.asset for t in self.repo.unfinished_trades()):
+            raise ManualEntryRejected(f"There is already an unfinished trade for {pair.asset}.")
+        if reason := self.engine.admission_block(pair.asset):
+            raise ManualEntryRejected("An entry risk limit blocks this trade.", checks=[reason])
+        room, why = self.engine.portfolio_room(pair)
+        if not room:
+            raise ManualEntryRejected("A portfolio limit blocks this trade.", checks=[why])
+
+        try:
+            async with asyncio.timeout(20):
+                evidence = await self._verification_data(pair, fallback_class=route.asset_class)
+        except TimeoutError:
+            raise ManualEntryRejected("Exchange checks timed out. No paper orders were sent.") from None
+        if evidence is None:
+            raise ManualEntryRejected("Fresh exchange data is unavailable. No paper orders were sent.")
+        if not eligible():
+            raise ManualEntryRejected("The Market snapshot changed or expired during the entry check.")
+        long, short, vol, block = evidence
+        now = self.clock.now()
+        try:
+            entry = plan_instant_entry(self.params, now, books=(long.book, short.book), metas=(long.meta, short.meta),
+                                       funding=(long.funding, short.funding))
+        except ValueError as exc:
+            raise ManualEntryRejected(str(exc)) from exc
+        decision = evaluate_entry(pair, long, short, vol, self.params, now=now, zero_delta_age_seconds=age(),
+                                  earnings_block=block, instant_plan=entry.plan)
+        decision.metrics["entry_source"] = "manual_paper"
+        decision.metrics["manual_source"] = request["source"]
+        if decision.outcome is not Outcome.ENTER:
+            self._record(pair, decision, None)
+            failed = [c.name for c in decision.checks if not c.passed and c.blocking != "info"]
+            raise ManualEntryRejected("Entry checks did not pass. No paper orders were sent.", checks=failed)
+
+        active = await self.engine.open_manual_paper(pair, {
+            "asset_class": route.asset_class, "manual_opportunity_id": opportunity_id, "manual_request": request,
+            "decision": {"outcome": decision.outcome.value, "admitted_as": "manual_paper",
+                         "metrics": decision.metrics, "checks": [c.__dict__ for c in decision.checks]},
+        }, entry, still_eligible=eligible)
+        from app.persistence.models import ZeroDeltaObservation
+        await self.repo.offload(self.repo.record_many, [
+            (ZeroDeltaObservation, dict(trade_id=active.id, venue_name=venue, timestamp=obs.timestamp,
+                funding_apr=obs.funding_apr, normalized_funding_rate_per_hour=obs.normalized_funding_rate_per_hour))
+            for venue, observations in route.histories.items() for obs in observations
+        ])
+        self.repo.audit("manual_paper_entry", {**request, "opportunity_id": opportunity_id, "state": active.state.value},
+                        active.id)
+        return active
 
     # ---- step 1: identify ----------------------------------------------------------------------
     def _tradable(self, pair: PairAnalytics) -> bool:
@@ -352,12 +511,15 @@ class Scanner:
         return [a for a in names + extras if a not in excl]
 
     def _keep(self, pairs: list[PairAnalytics]) -> list[PairAnalytics]:
-        """The best candidates of one coin (and its best tradable ones), in rank order, one per venue pair."""
-        ranked = rank(pairs, self.params.selection_metric)
+        """One candidate per venue pair; Dash retains a bounded shortlist per coin."""
         keep, seen = [], set()
-        # Filter before truncation: obsolete edges must not crowd a viable lower-ranked pair out of memory.
-        viable = [p for p in ranked if not self.params.selection_require_live_edge or p.current_funding_edge > 0]
-        for p in viable[:KEEP_TOP_PER_ASSET] + [q for q in viable if self._tradable(q)][:KEEP_TRADABLE_PER_ASSET]:
+        candidates = pairs  # PostgreSQL already bounds the pool. Coverage is valid even when funding is not.
+        if not self.database_source:
+            # Filter before truncation: obsolete edges must not crowd a viable lower-ranked pair out of memory.
+            viable = [p for p in rank(pairs, self.params.selection_metric)
+                      if not self.params.selection_require_live_edge or p.current_funding_edge > 0]
+            candidates = viable[:KEEP_TOP_PER_ASSET] + [p for p in viable if self._tradable(p)][:KEEP_TRADABLE_PER_ASSET]
+        for p in candidates:
             key = (p.long_leg.venue_name, p.short_leg.venue_name)
             if key not in seen:
                 seen.add(key)
@@ -376,7 +538,8 @@ class Scanner:
         """Every possible pair for one coin with its 7-day funding analytics, straight from Zero Delta.
 
         Returns (report, kept histories, candidate pairs, the same coin's candidates one week earlier, failure).
-        Only the best candidates are kept, so a sweep over ~450 coins stays small in memory.
+        Dash retains a shortlist per coin so a sweep over ~450 coins stays small in memory. PostgreSQL already
+        bounds research before fetching history, and assessment-only markets do not enter that shortlist.
         """
         report = ScanReport(asset, scanned_at=self.clock.now().isoformat())
         analysis, reason, detail = await self._analysis(asset)
@@ -384,9 +547,14 @@ class Scanner:
             report.zero_delta_ok, report.note = False, detail or "Zero Delta unavailable"
             return report, None, [], [], (reason, detail)
         newest = self._newest(analysis)
+        candidate_analysis = analysis
+        if analysis.source == "postgres":
+            markets = self._db_candidate_markets.get(asset, set())
+            candidate_analysis = analysis.model_copy(update={"markets": tuple(
+                m for m in analysis.markets if m.snapshot.exchange_key in markets)})
         # Pure computation, 0.3-0.4 s per run for BTC or ETH (measured live): in a worker thread, so the event loop
         # that also runs the trades and the API is not held for it (two big coins at once paused it ~2 s per sweep).
-        pairs, earlier = await asyncio.to_thread(self._candidate_pairs, analysis, newest)
+        pairs, earlier = await asyncio.to_thread(self._candidate_pairs, candidate_analysis, newest)
         await self.repo.offload(self._persist_discovery, analysis, pairs)
         report.market_validation = [{"venue": m.snapshot.venue_name, "exchange": m.snapshot.exchange_key,
             "symbol": m.snapshot.market_identifier, "eligible": m.eligible, "reasons": list(m.reasons),
@@ -412,11 +580,23 @@ class Scanner:
             if saved.asset == asset:
                 venues.update((saved.long_venue, saved.short_venue))
         kept = _Kept(asset, {v: analysis.histories[v] for v in venues if v in analysis.histories}, newest,
-                     any(m.snapshot.venue_name in TRADFI_VENUE_HINTS for m in analysis.markets), analysis.received_at)
-        kept.source_time = min((m.snapshot.timestamp for m in analysis.markets if m.eligible
+                     any(m.snapshot.venue_name in TRADFI_VENUE_HINTS for m in candidate_analysis.markets), analysis.received_at)
+        kept.source_time = min((m.snapshot.timestamp for m in candidate_analysis.markets if m.eligible
                                 and m.snapshot.timestamp is not None), default=None)
-        report.top_pairs = [dict(self._pair_row(p), asset=asset, executable=self._tradable(p))
-                            for p in rank(pairs, self.params.selection_metric)[:5]]
+        for pair in rank(pairs, "mean")[:MARKET_DISPLAY_LIMIT]:
+            tradable = self._tradable(pair)
+            report.top_pairs.append(dict(self._pair_row(pair), asset=asset, executable=tradable))
+            if not tradable or self.params.run_mode != "paper":
+                continue
+            legs = pair.long_leg, pair.short_leg
+            at = analysis.received_at
+            if self.database_source:
+                times = [leg.funding_as_of for leg in legs]
+                if any(ts is None for ts in times):
+                    continue
+                at = min(times)
+            report.market_routes[self._key(pair)] = _MarketRoute(
+                pair, at, {leg.venue_name: analysis.histories.get(leg.venue_name, ()) for leg in legs})
         return report, kept, keep, keep_earlier, None
 
     # ---- stocks: asset class and the earnings blackout -------------------------------------------
@@ -556,14 +736,57 @@ class Scanner:
     def _select(self, pairs: list[PairAnalytics], *, with_earnings: bool = True) -> tuple[list[Pick], list[Pick]]:
         """with_earnings=False is the walk-forward replay of an earlier week: today's earnings blackout and today's
         set-aside pairs did not exist then, so neither applies."""
+        pairs = [p for p in pairs if self._venue_allowed(p.long_leg.venue_name)
+                 and self._venue_allowed(p.short_leg.venue_name)]
         return select(pairs, self.params.selection_count, self.params.selection_metric, self._exec_source,
                       one_per_asset=self.params.selection_one_per_asset,
                       require_live_edge=self.params.selection_require_live_edge,
-                      blocked=(lambda p: self._earnings_block.get(p.asset) or self._parked_reason(p))
-                      if with_earnings else None,
+                       blocked=self._candidate_block if with_earnings else None,
                       missing_label=("not enabled for live trading:" if self.execution_venue else
                                      "excluded (EXCLUDE_VENUES) or no adapter yet for" if self.excluded_venues else
-                                     "no adapter yet for"))
+                                      "no adapter yet for"))
+
+    def _candidate_block(self, pair: PairAnalytics) -> str | None:
+        return self._earnings_block.get(pair.asset) or self._parked_reason(pair)
+
+    def _entry_candidates(self, found: dict) -> list[Pick]:
+        """Publish the routes and apply the very same prefilters to the executable queue."""
+        pairs = [p for _, candidates, _ in found.values() for p in candidates]
+        _, tradable = select(pairs, len(pairs), self.params.selection_metric, self._exec_source)
+        candidates, rows = [], {}
+        for pick in tradable:
+            p = pick.pair
+            blocked = self._candidate_block(p)
+            if not blocked and self.params.selection_require_live_edge and p.current_funding_edge <= 0:
+                blocked = "Provider funding snapshot has no positive edge"
+            rows[self._key(p)] = {
+                "rank": pick.rank, "asset": p.asset, "long": p.long_leg.venue_name, "short": p.short_leg.venue_name,
+                "score_apr": float(pick.score_apr), "now_apr": float(p.current_funding_edge * 8760),
+                "excluded_reason": blocked,
+            }
+            if blocked is None:
+                candidates.append(pick)
+        self._entry_at, self._entry_routes = self.clock.now().isoformat(), rows
+        return candidates
+
+    def entry_candidates_view(self) -> dict:
+        """Read on the event loop: a compact snapshot of what is actually queued, not the replay highlights."""
+        watched = {self._key(pick.pair) for pick in self.watch}
+        rows = [{**row, "forward": self._entry_status.get(key), "check": self._entry_checks.get(key),
+                 "watching": key in watched} for key, row in self._entry_routes.items()]
+        return {
+            "at": self._entry_at, "metric": self.params.selection_metric,
+            "source": "postgres" if self.database_source else "dash", "provider_block": self._zd_alerted,
+            "rows": rows,
+            "top": [r for r in rows if not r["excluded_reason"]
+                    and (r["forward"] or {}).get("status") != "set_aside"][:3],
+        }
+
+    def _clear_entry_candidates(self) -> None:
+        self._entry_at, self._entry_routes = None, {}
+        self._entry_checks.clear()
+        self._entry_status.clear()
+        self._watch_seen.clear()
 
     def _parked_reason(self, pair: PairAnalytics) -> str | None:
         entry = self._parked.get(self._key(pair))
@@ -584,8 +807,7 @@ class Scanner:
             self._mismatch_sweeps.pop(key, None)
 
     def _park_if_permanent(self, pair: PairAnalytics, decision: Decision) -> bool:
-        """True when the pair failed a check that will not clear within hours: it leaves the watch and the next
-        selection, so its slot goes to the next best pair."""
+        """A long-lived failure removes this pair from entry consideration, not its coin's alternatives."""
         failed = sorted(c.name for c in decision.checks if not c.passed and c.name in PERMANENT_CHECKS)
         sweeps = self._mismatch_sweeps.get(self._key(pair), 0)
         if not failed and decision.outcome is Outcome.MISMATCH and sweeps >= MISMATCH_SWEEPS_TO_PARK:
@@ -658,7 +880,13 @@ class Scanner:
         await self._load_bars(set(firsts), firsts)
 
         def rows(picks: list[Pick]) -> list[dict]:
-            return [self._pick_row(k, self._simulate(k.pair, found[k.pair.asset][0])) for k in picks]
+            out = []
+            for k in picks:
+                row = self._pick_row(k, self._simulate(k.pair, found[k.pair.asset][0]))
+                if k.tradable:
+                    row["forward"] = self._entry_status.get(self._key(k.pair), row["forward"])
+                out.append(row)
+            return out
 
         rule_check = self._walk_forward(found)
         live_edge_dropped = sum(1 for p in rank(all_pairs, self.params.selection_metric) if p.current_funding_edge <= 0)
@@ -706,7 +934,7 @@ class Scanner:
         self._selected_keys = keys
         return overall, tradable
 
-    # ---- step 4: verify live and (paper) trade only what was selected --------------------------
+    # ---- step 4: verify eligible candidates and admit at most one trade per coin ----------------
     def _record(self, pair: PairAnalytics, decision: Decision, report: ScanReport | None) -> None:
         if report is not None:
             report.verified += 1
@@ -719,75 +947,98 @@ class Scanner:
     def _key(pair: PairAnalytics) -> tuple:
         return pair.asset, pair.long_leg.venue_name, pair.short_leg.venue_name
 
-    async def _verify_and_enter(self, picks: list[Pick], found: dict, reports: dict[str, ScanReport]) -> None:
+    async def _process_candidates(self, found: dict, reports: dict[str, ScanReport], total_pairs: int,
+                                  *, verify: bool) -> None:
         async with self._enter_lock:
-            busy = {(t.asset, t.long_venue, t.short_venue) for t in self.repo.unfinished_trades()}
-            opened_assets: set[str] = set()
-            waiting: list[Pick] = []
-            for pick in picks:
-                pair = pick.pair
-                report = reports[pair.asset]
-                if self._key(pair) in busy or pair.asset in opened_assets or any(a == pair.asset for a, _, _ in busy):
-                    self._forward_status(pair, "active", "an existing trial already covers this asset")
-                    continue
-                at = self._provider_time(found[pair.asset][0])
-                age = (self.clock.now() - at).total_seconds() if at else None
-                decision = await self.verify_pair(pair, zd_age_seconds=age)
-                if decision is None:
-                    self._forward_status(pair, "waiting", "direct venue data unavailable")
-                    waiting.append(pick)
-                    continue
-                self._record(pair, decision, report)
-                self._watch_seen[self._key(pair)] = (decision.outcome, tuple(decision.reasons))
+            if self.stopping:
+                return
+            # An older watch must never use a new sweep's timestamp to validate its old pair.
+            self._found, self.watch = found, []
+            self._clear_entry_candidates()
+            await self._select_and_simulate(found, total_pairs)
+            if verify and not self.stopping and not self._zd_alerted:
+                _, parked = await self._verify_and_enter(self._entry_candidates(found), reports)
+                if self.database_source and parked and not self.stopping:
+                    # Promote the next eligible dashboard picks without verifying any pair twice in this sweep.
+                    await self._select_and_simulate(found, total_pairs)
+            if not self.stopping:
+                await self._score_saved_picks(found)
+
+    async def _verify_and_enter(self, candidates: list[Pick], reports: dict[str, ScanReport],
+                                *, recheck: bool = False) -> tuple[int, bool]:
+        """One ranked pass, with the entry lock held by the caller and at most one verification in flight."""
+        busy = {t.asset for t in self.repo.unfinished_trades()}
+        waiting: list[Pick] = []
+        opened = 0
+        parked = False
+        for pick in candidates:
+            if self.stopping or self._zd_alerted:
+                break
+            pair = pick.pair
+            if pair.asset in busy:
+                self._forward_status(pair, "active", "an existing trade already covers this coin")
+                continue
+            if recheck and not self._tradable(pair):
+                self._forward_status(pair, "waiting", "one or both venues are unavailable for trading")
+                waiting.append(pick)
+                continue
+            kept = self._found[pair.asset][0]
+            at = self._provider_time(kept)
+            age = (self.clock.now() - at).total_seconds() if at else None
+            decision = await self.verify_pair(pair, zd_age_seconds=age)
+            if self.stopping or self._zd_alerted:
+                break
+            key = self._key(pair)
+            self._entry_checks[key] = {
+                "at": self.clock.now().isoformat(), "outcome": decision.outcome.value if decision else None,
+                "failed": [c.name for c in decision.checks if not c.passed and c.blocking != "info"] if decision else [],
+                "expected_net_edge_bps": decision.metrics.get("expected_net_edge_bps") if decision else None,
+                "low_vol_score": decision.metrics.get("low_vol_score") if decision else None,
+                "net_funding_per_hour": decision.metrics.get("net_funding_per_hour") if decision else None,
+            }
+            if decision is None:
+                self._forward_status(pair, "waiting", "direct venue data unavailable")
+                waiting.append(pick)
+                continue
+            report = reports.get(pair.asset) or ScanReport(pair.asset)
+            seen = decision.outcome, tuple(decision.reasons)
+            if not recheck or self._watch_seen.get(key) != seen:
+                self._record(pair, decision, None if recheck else report)
+                self._watch_seen[key] = seen
                 await self._announce(pair, decision)
+            if not recheck:
                 self._count_mismatch(pair, decision)
-                if self._park_if_permanent(pair, decision):
-                    continue  # not watched: it cannot pass, and the next sweep gives its slot to another pair
-                if await self._admit(pair, decision, report, found[pair.asset][0]):
-                    opened_assets.add(pair.asset)  # one new trade per asset per scan
+            if self._park_if_permanent(pair, decision):
+                parked = True
+                continue
+            if await self._admit(pair, decision, report, kept):
+                busy.add(pair.asset)
+                opened += 1
+            else:
+                waiting.append(pick)
+        self.watch = []
+        if not self.stopping and not self._zd_alerted:
+            for pick in waiting:
+                if pick.pair.asset in busy:
+                    self._forward_status(pick.pair, "active", "another pair for this coin opened a trade")
                 else:
-                    waiting.append(pick)
-            self.watch = waiting
+                    self.watch.append(pick)
+        return opened, parked
 
     async def recheck_watch(self) -> int:
-        """Re-verify the selected pairs that are waiting (every minute, on fresh direct-venue data).
+        """Re-verify waiting candidates on fresh direct-venue data.
 
         Returns how many trades were opened. A decision is stored only when its outcome or reasons change, so the
         audit trail shows every transition without a row per minute.
         """
-        if not self.watch or not self.engine.kill.entries_allowed or self.engine.blocked():
+        watch = self.watch
+        if not watch or not self.engine.kill.entries_allowed or self.engine.blocked():
             return 0
-        opened = 0
         async with self._enter_lock:
-            busy = {(t.asset, t.long_venue, t.short_venue) for t in self.repo.unfinished_trades()}
-            still: list[Pick] = []
-            for pick in self.watch:
-                pair = pick.pair
-                if self._key(pair) in busy or any(a == pair.asset for a, _, _ in busy):
-                    continue
-                kept = self._found.get(pair.asset, (None,))[0]
-                at = self._provider_time(kept) if kept else None
-                age = (self.clock.now() - at).total_seconds() if at else None
-                decision = await self.verify_pair(pair, zd_age_seconds=age)
-                if decision is None:
-                    self._forward_status(pair, "waiting", "direct venue data unavailable")
-                    still.append(pick)
-                    continue
-                seen = (decision.outcome, tuple(decision.reasons))
-                if self._watch_seen.get(self._key(pair)) != seen:
-                    self._watch_seen[self._key(pair)] = seen
-                    self._record(pair, decision, None)
-                    await self._announce(pair, decision)
-                if self._park_if_permanent(pair, decision):
-                    continue
-                report = self.last_report.get(pair.asset) or ScanReport(pair.asset)
-                if kept is not None and await self._admit(pair, decision, report, kept):
-                    opened += 1
-                    busy.add(self._key(pair))
-                    continue
-                still.append(pick)
-            self.watch = still
-        return opened
+            if self.watch is not watch or not self.engine.kill.entries_allowed or self.engine.blocked():
+                return 0
+            opened, _ = await self._verify_and_enter(watch, self.last_report, recheck=True)
+            return opened
 
     async def scan_all(self, assets: list[str]) -> list[ScanReport]:
         """The whole plan over `assets`: identify every pair, select the best, simulate them, verify and enter.
@@ -854,26 +1105,20 @@ class Scanner:
 
         total_pairs = sum(r.pairs_found for r in reports.values())
         if found:
-            self._found = found
-            _, tradable = await self._select_and_simulate(found, total_pairs)
-            await self._score_saved_picks(found)
-            if state["abort"] is None:
-                await self._verify_and_enter(tradable, found, reports)
-            else:
-                self.watch = []
+            await self._process_candidates(found, reports, total_pairs, verify=state["abort"] is None)
         else:
-            self.watch = []  # stale picks must not survive a provider outage
-            self._found = {}
+            async with self._enter_lock:
+                self._found, self.watch = {}, []  # stale picks must not survive a provider outage
+                self._clear_entry_candidates()
 
         for r in reports.values():
             self.last_report[r.asset] = r
-        top = [row for r in reports.values() for row in r.top_pairs]
-        self.last_top_pairs = sorted(top, key=lambda row: -row["mean_apr"])[:60]
         finished = self.clock.now()
+        self._set_market_snapshot(reports, finished, partial=bool(attempted - ok))
         check = (self.last_selection or {}).get("rule_check") or {}
         self.sweep = {
             "assets_total": len(assets), "assets_scanned": ok, "assets_failed": attempted - ok,
-            "assets_skipped": len(assets) - attempted, "aborted": state["abort"],
+            "assets_skipped": len(assets) - attempted, "aborted": state["abort"], "partial": bool(attempted - ok and ok),
             "assets_with_pairs": sum(1 for r in reports.values() if r.pairs_found),
             "pairs_total": total_pairs, "tradable_pairs": sum(r.executable_pairs for r in reports.values()),
             "verified": sum(r.verified for r in reports.values()),
@@ -913,10 +1158,12 @@ class Scanner:
             await self.repo.offload(lambda: self.repo.save_summary_batch(batch.model_dump(mode="json")))  # ~2.3 MB
             pool = screen_summary(batch, None if "ALL" in assets else set(assets), self._excluded_assets,
                 self.zd_settings.min_avg_24h_volume_usd, self.zd_settings.research_pair_limit, self._exec_source)
-            self._db_markets, self._db_symbols = {}, {}
-            self._db_candidate_assets = {p["asset"] for p in pool}
+            self._db_candidate_markets = {}
             for p in pool:
-                self._db_markets.setdefault(p["asset"], set()).update((p["long_exchange"], p["short_exchange"]))
+                self._db_candidate_markets.setdefault(p["asset"], set()).update(
+                    (p["long_exchange"], p["short_exchange"]))
+            self._db_markets = {asset: markets.copy() for asset, markets in self._db_candidate_markets.items()}
+            self._db_symbols = {}
             for saved in self._due_selections:
                 for role in ("long", "short"):
                     leg = (saved.detail.get("pair") or {}).get(role + "_leg") or {}
@@ -930,6 +1177,7 @@ class Scanner:
                         self._db_symbols.setdefault(saved.asset, {})[exchange] = leg["market_identifier"]
             self.discovery = {"source": "postgres", "batch_id": batch.id, "as_of": batch.as_of.isoformat(),
                 "fetched_at": batch.fetched_at.isoformat(), "summary_rows": len(batch.markets),
+                "allowed_venues": list(self.zd_settings.allowed_venues),
                 "summary_refresh_verified": batch.refresh_verified,
                 "scope": "best among history-validated shortlist; summary ranks are provisional",
                 "research_pair_limit": self.zd_settings.research_pair_limit, "screening": pool,
@@ -967,7 +1215,7 @@ class Scanner:
                 report = reports.get(screened["asset"])
                 screened["validation"] = [m for m in report.market_validation
                     if m["venue"] in {screened["long"], screened["short"]}] if report else []
-            viable = any(p.asset in self._db_candidate_assets for p in validated)
+            viable = bool(validated)
             if timeouts and (not viable or (timeouts >= MAX_CONSECUTIVE_ERRORS and timeouts * 2 >= attempted)):
                 await self._zd_failure("zero_delta_outage", f"{timeouts}/{attempted} selected market history queries timed out")
             elif pool and not viable:
@@ -978,25 +1226,10 @@ class Scanner:
                     detail = (f"partial batch: {timeouts} market query timeout(s); validated markets remain usable" if timeouts
                               else "summary read; selected raw-market coverage checked; upstream summary refresh marker unavailable")
                     self.health.mark("zero_delta", not timeouts, detail, stale_after=scan_stale_seconds(self.params))
-            self._found = found
             total = sum(r.pairs_found for r in reports.values())
-            await self._select_and_simulate(found, total)
-            await self._score_saved_picks(found)
-            if self._zd_alerted is None:
-                # A permanently incompatible pick does not waste a slot until the next hour.
-                for _attempt in range(len(pool) + 1):
-                    if self.stopping:
-                        break
-                    parked_before = len(self._parked)
-                    pairs = [p for _, ps, _ in found.values() for p in ps]
-                    _, picks = self._select(pairs)
-                    await self._verify_and_enter(picks, found, reports)
-                    if len(self._parked) == parked_before:
-                        break
-                    await self._select_and_simulate(found, total)
+            await self._process_candidates(found, reports, total, verify=self._zd_alerted is None)
             self.last_report = reports
-            self.last_top_pairs = sorted([row for r in reports.values() for row in r.top_pairs],
-                                         key=lambda r: -r["mean_apr"])[:60]
+            self._set_market_snapshot(reports, self.clock.now(), partial=bool(timeouts))
             self.sweep = {"source": "postgres", "assets_total": len({m.coin for m in batch.markets}),
                 "assets_scanned": len(found), "assets_failed": sum(not r.zero_delta_ok for r in reports.values()),
                 "assets_skipped": len({m.coin for m in batch.markets}) - len(reports),
@@ -1036,6 +1269,26 @@ class Scanner:
         reports = await self.scan_all([asset])
         return reports[0] if reports else ScanReport(asset, zero_delta_ok=False, note="not scanned")
 
+    def _set_market_snapshot(self, reports: dict[str, ScanReport], at: datetime, *, partial: bool) -> None:
+        rows = sorted((r for report in reports.values() for r in report.top_pairs),
+                      key=lambda r: (-r["mean_apr"], r["asset"], r["long"], r["short"]))[:MARKET_DISPLAY_LIMIT]
+        if self._zd_alerted is None and not self.stopping:
+            routes, published = {}, []
+            for row in rows:
+                asset = row["asset"]
+                route = reports[asset].market_routes.get((asset, row["long"], row["short"]))
+                if route is not None:
+                    entry_id = uuid4().hex
+                    routes[entry_id] = replace(route, asset_class=self._asset_class.get(asset, CRYPTO))
+                    expires = route.provider_time + timedelta(seconds=self.params.zero_delta_max_age_seconds)
+                    row = {**row, "entry_id": entry_id, "entry_expires_at": expires.isoformat()}
+                published.append(row)
+            self._market_routes, self.last_top_pairs = routes, published
+            self.last_market_at, self.last_market_partial = at.isoformat(), partial
+        # Keep entry histories only for the bounded published snapshot, not in last_report across all coins.
+        for report in reports.values():
+            report.market_routes.clear()
+
     @staticmethod
     def _pair_row(p: PairAnalytics) -> dict:
         """Plain numbers for the dashboard. Edges are shown as APR % (per-hour percent x 8760)."""
@@ -1066,16 +1319,25 @@ class Scanner:
             log.info("candidate rejected %s: %s", label, ", ".join(decision.reasons))
 
     async def _try_open(self, pair: PairAnalytics, decision: Decision, report: ScanReport,
-                         analysis, *, shadow: bool = False, original: Decision | None = None) -> bool:
-        if not self.engine.kill.entries_allowed or self.engine.blocked():
-            return False
+                         analysis, *, shadow: bool = False, original: Decision | None = None) -> tuple[bool, str]:
+        if self.stopping or self._zd_alerted:
+            return False, ""
+        if not self.engine.kill.entries_allowed:
+            return False, "New entries are paused"
+        if (reason := self.engine.blocked()):
+            return False, f"New entries are blocked: {self.notifier.scrub(reason)}"
         if (reason := self.engine.admission_block(pair.asset, shadow=shadow)):
-            report.note = f"entry guard: {reason}"
-            return False
+            return False, f"entry guard: {reason}"
         ok, why = (True, "") if shadow else self.engine.portfolio_room(pair)
         if not ok:
-            report.note = f"limit reached: {why}"
-            return False
+            return False, f"limit reached: {why}"
+        at, routes = self._provider_time(analysis), self._entry_routes
+
+        def still_eligible() -> bool:
+            return (not self.stopping and not self._zd_alerted and self._entry_routes is routes
+                    and self._tradable(pair) and at is not None
+                    and (self.clock.now() - at).total_seconds() <= self.params.zero_delta_max_age_seconds)
+
         try:
             # asset_class travels with the trade: OKX, BloFin and MEXC do not label stock contracts, so the engine's
             # per-slice earnings check needs the sweep's classification (from the venues that do label them).
@@ -1085,17 +1347,17 @@ class Scanner:
                 "outcome": (original or decision).outcome.value,
                 "admitted_as": "shadow_research" if shadow else "profit_gated", "metrics": decision.metrics,
                 "checks": [c.__dict__ for c in decision.checks]},
-                "asset_class": self._asset_class.get(pair.asset, CRYPTO)}, shadow=shadow)
+                "asset_class": self._asset_class.get(pair.asset, CRYPTO)}, shadow=shadow, still_eligible=still_eligible)
         except (RuntimeError, ExchangeError, UnsupportedVenue, ValueError, *DB_OUTAGE_ERRORS) as exc:
             # ValueError: a malformed book or plan must cost one pick, never the rest of the sweep (audit L5).
             # a trade that cannot be recorded is not opened (DB_OUTAGE_ERRORS: the database is locked or down)
-            report.note = f"not opened: {type(exc).__name__}: {exc}"[:300]
             # A plain RuntimeError is the engine's deliberate refusal (trial capacity, a portfolio limit, the kill
             # switch): routine and repeated every scan, so INFO. Anything else is a failure worth a warning.
-            log.log(logging.INFO if type(exc) is RuntimeError else logging.WARNING, "could not open trade: %s", exc)
-            return False
+            detail = self.notifier.scrub(str(exc))
+            log.log(logging.INFO if type(exc) is RuntimeError else logging.WARNING, "could not open trade: %s", detail)
+            return False, f"not opened: {type(exc).__name__}: {detail}"[:300]
         (report.shadow_opened if shadow else report.opened).append(trade.id)
-        self._forward_status(pair, "shadow" if shadow else "paper", trade_id=trade.id)
+        self._forward_status(pair, "shadow" if shadow else self.params.run_mode, trade_id=trade.id)
         from app.persistence import models as m  # audit trail: what Zero Delta reported for this trade (section 43)
         for venue in (pair.long_leg.venue_name, pair.short_leg.venue_name):
             for obs in analysis.histories.get(venue, ()):
@@ -1105,16 +1367,18 @@ class Scanner:
         self.repo.add_decision(asset=pair.asset, long_venue=pair.long_leg.venue_name,
                                 short_venue=pair.short_leg.venue_name, outcome="SHADOW_ENTERED" if shadow else "ENTERED",
                                checks=[], metrics=decision.metrics, trade_id=trade.id)
-        return True
+        return True, ""
 
     def _forward_status(self, pair, status, reason=None, trade_id=None) -> None:
         """Note a pick's forward-trial status. Only a change is saved, and only the small status record: rewriting
         the whole selection once a minute per waiting pick wrote ~2.5 GB a day (audit 2026-11-13, M3)."""
+        key = self._key(pair)
         value = {"status": status, "reason": reason, "trade_id": trade_id}
+        self._entry_status[key] = value
         changed = False
         for kind in ("overall", "tradable"):
             for row in self.last_selection.get(kind, []):
-                if (row["asset"], row["long"], row["short"]) == self._key(pair) and row.get("forward") != value:
+                if (row["asset"], row["long"], row["short"]) == key and row.get("forward") != value:
                     row["forward"] = value
                     changed = True
         if changed:
@@ -1123,8 +1387,11 @@ class Scanner:
                 for row in self.last_selection.get(kind, []) if row.get("forward")})
 
     async def _admit(self, pair, decision, report, kept) -> bool:
-        if decision.outcome is Outcome.ENTER and await self._try_open(pair, decision, report, kept):
-            return True
+        note = ""
+        if decision.outcome is Outcome.ENTER:
+            opened, note = await self._try_open(pair, decision, report, kept)
+            if opened:
+                return True
         # The research trial drops ONLY the discretionary net-edge/portfolio gates. Market safety and Alex's
         # spread, volatility, earnings, sizing and paired-execution rules still apply through the same engine.
         failed = [c for c in decision.checks if not c.passed and c.blocking != "info" and c.name != "expected_net_edge"]
@@ -1132,9 +1399,14 @@ class Scanner:
             trial = Decision(Outcome.ENTER,
                              [replace(c, blocking="info") if c.name == "expected_net_edge" else c for c in decision.checks],
                              decision.metrics)
-            if await self._try_open(pair, trial, report, kept, shadow=True, original=decision):
+            opened, shadow_note = await self._try_open(pair, trial, report, kept, shadow=True, original=decision)
+            if opened:
                 return True
-        self._forward_status(pair, "waiting", ", ".join(filter(None, [", ".join(decision.reasons), report.note])))
+            note = shadow_note or note
+        if note:
+            report.note = note
+        # A note about a different hedge of this coin must not leak into this pair's decision.
+        self._forward_status(pair, "waiting", ", ".join(filter(None, [", ".join(decision.reasons), note])))
         return False
 
     async def _score_saved_picks(self, found: dict) -> None:
@@ -1163,19 +1435,10 @@ class Scanner:
             elif self.clock.now() - start > timedelta(days=HISTORY_KEEP_DAYS):
                 self.repo.score_selection(row.id, {"status": "unavailable", "reason": "history window expired or incomplete"})
 
-    def restore_watch(self) -> None:
+    def restore_highlights(self) -> None:
+        """Historical highlights survive startup; entry queues require fresh validated provider evidence."""
         self.watch = []
         self._found = {}
-        saved = self.repo.latest_selection()
-        self.last_selection = saved
-        if self.database_source:
-            return  # revalidate a database batch before admitting a restored pick
-        for row in saved.get("tradable", []):
-            if not row.get("pair"):
-                continue
-            pair = PairAnalytics.model_validate(row["pair"])
-            at = datetime.fromisoformat(saved["at"])
-            if (self.clock.now() - at).total_seconds() > self.params.zero_delta_max_age_seconds:
-                continue
-            self.watch.append(Pick(row["rank"], pair, D(str(row["score_apr"])), True, None))
-            self._found[pair.asset] = (_Kept(pair.asset, {}, received_at=at), [], [])
+        self._market_routes.clear()
+        self._clear_entry_candidates()
+        self.last_selection = self.repo.latest_selection()

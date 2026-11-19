@@ -91,16 +91,18 @@ def test_log_level_controls_what_bot_log_records(tmp_path):
     assert "a warning line" in bot and "an info line" not in bot
 
 
-def test_secrets_are_masked_in_both_files(tmp_path):
+def test_secrets_are_masked_in_files_and_console(tmp_path, capsys):
     log_dir = configure(tmp_path)
     logging.getLogger("httpx").info(
         'HTTP Request: GET https://fapi.binance.com/fapi/v1/order?symbol=GRVTUSDT&timestamp=1&signature=deadbeef99'
         ' "HTTP/1.1 200 OK"')
     logging.getLogger("httpx").info(
         'HTTP Request: POST https://api.telegram.org/bot123456:ABC-def_GHI/sendMessage "HTTP/1.1 200 OK"')
+    logging.getLogger("app.notifications.telegram_commands").warning(
+        "poll https://api.telegram.org/bot123456:ABC-def_GHI/getUpdates failed")
     logging.getLogger("app.exchanges").warning("retry https://x.test/y?api_key=SECRETKEY&limit=5")
     http, bot = read(log_dir / "http.log"), read(log_dir / "bot.log")
-    for text in (http, bot):
+    for text in (http, bot, capsys.readouterr().err):
         assert "deadbeef99" not in text and "123456:ABC" not in text and "SECRETKEY" not in text
     assert "symbol=GRVTUSDT" in http and "signature=***" in http and "/bot***/sendMessage" in http
     assert "api_key=***" in bot and "limit=5" in bot

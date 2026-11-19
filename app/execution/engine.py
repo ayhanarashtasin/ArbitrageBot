@@ -10,6 +10,7 @@ Zero Delta is not used anywhere in this file: an outage there can never stop ris
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta
@@ -23,15 +24,16 @@ from app.domain.market import FundingInfo, OrderBook, OrderStatus, Side
 from app.domain.trade import EXPOSED, TERMINAL, TradeState, check_transition
 from app.exchanges.base import ExchangeError, ExchangeRequestError
 from app.execution.delta import DeltaState
+from app.execution.instant_entry import InstantPaperEntry
 from app.execution.pair_executor import Leg, PairExecutor, SliceRefused, SliceResult, SliceTooSmall, book_mid
 from app.execution.live import LiveVenue
 from app.execution.paper import PaperVenue
 from app.execution.twap import TwapPlan, make_exit_plan, make_lot_entry_plan
-from app.execution.venue_provider import UnsupportedVenue, VenueProvider
+from app.execution.venue_provider import PaperVenueProvider, UnsupportedVenue, VenueProvider
 from app.market_data.volatility import candles_needed, entry_allowed, low_vol_score
 from app.market_data.earnings import CRYPTO, EarningsCalendar, asset_class
 from app.notifications.notifier import Notifier
-from app.persistence.models import as_utc
+from app.persistence.models import Trade, as_utc
 from app.persistence.repository import DB_OUTAGE_ERRORS, Repository
 from app.risk.admission import configured as admission_configured, entry_block_reason
 from app.risk.engine import RiskAction, RiskDecision, RiskInputs, evaluate
@@ -118,6 +120,7 @@ class ActiveTrade:
     median_net_funding_per_hour_7d: Decimal | None = None
     pair: PairAnalytics | None = None
     shadow: bool = False
+    manual: bool = False
     forecast_exit_start: datetime | None = None
     fee_fractions: dict[str, Decimal] = field(default_factory=dict)
     last_books: dict[str, OrderBook] = field(default_factory=dict)
@@ -196,6 +199,7 @@ class TradeEngine:
         self.recovery_issues: dict[str, str] = {}  # manual/unmanaged trades must remain visible to health
         self.recovering: set[str] = set()
         self._recovery_retry_at: datetime | None = None
+        self._admission_lock = asyncio.Lock()  # serialize new trade records, never management of existing trades
 
     # ==== admission ==============================================================================
     def blocked(self) -> str | None:
@@ -221,11 +225,12 @@ class TradeEngine:
             # Admission fails closed. Exits and risk management never depend on this read succeeding.
             return "entry_loss_evidence_unavailable"
 
-    def portfolio_room(self, pair: PairAnalytics) -> tuple[bool, str]:
+    def portfolio_room(self, pair: PairAnalytics, *, unfinished: list[Trade] | None = None) -> tuple[bool, str]:
         """Section 51 limits. Notional per venue counts one leg; per asset and total count both legs."""
         p = self.params
         target = p.target_notional_per_leg_usd
-        exposed = [t for t in self.repo.unfinished_trades() if not (t.context or {}).get("shadow")]
+        trades = self.repo.unfinished_trades() if unfinished is None else unfinished
+        exposed = [t for t in trades if not (t.context or {}).get("shadow")]
         if len(exposed) >= p.max_concurrent_trades:
             return False, "max_concurrent_trades"
         gross = sum((t.target_notional_per_leg * 2 for t in exposed), D(0)) + target * 2
@@ -240,47 +245,93 @@ class TradeEngine:
                 return False, "max_notional_per_venue_usd"
         return True, ""
 
-    async def open_trade(self, pair: PairAnalytics, decision_context: dict[str, Any], *, shadow: bool = False) -> ActiveTrade:
-        """Create a trade whose entry has already been approved by the deterministic validator."""
+    def _require_entries_allowed(self, still_eligible: Callable[[], bool] | None) -> None:
         if not self.kill.entries_allowed:
             raise RuntimeError("new entries are paused by the kill switch")
         if (reason := self.blocked()):
             raise RuntimeError(f"new trades are blocked: {reason}")
+        if still_eligible is not None and not still_eligible():
+            raise RuntimeError("entry candidate no longer has valid verification data")
+
+    @property
+    def supports_manual_paper(self) -> bool:
+        return self.params.run_mode == "paper" and isinstance(self.provider, PaperVenueProvider)
+
+    async def open_manual_paper(self, pair: PairAnalytics, decision_context: dict[str, Any],
+                                entry: InstantPaperEntry, *, still_eligible: Callable[[], bool]) -> ActiveTrade:
+        """A verified paper entry is attempted here and now. It never queues future increases in exposure."""
+        if not self.supports_manual_paper:
+            raise RuntimeError("Manual entry is available only in paper mode.")
+        async with self._admission_lock:
+            active = await self._open_trade(pair, decision_context, shadow=False, still_eligible=still_eligible,
+                                            instant=entry)
+        return active
+
+    async def open_trade(self, pair: PairAnalytics, decision_context: dict[str, Any], *, shadow: bool = False,
+                         still_eligible: Callable[[], bool] | None = None) -> ActiveTrade:
+        """Create one trade for this coin after the deterministic verifier has approved its exact route."""
+        async with self._admission_lock:
+            return await self._open_trade(pair, decision_context, shadow=shadow, still_eligible=still_eligible)
+
+    async def _open_trade(self, pair: PairAnalytics, decision_context: dict[str, Any], *, shadow: bool,
+                          still_eligible: Callable[[], bool] | None,
+                          instant: InstantPaperEntry | None = None) -> ActiveTrade:
+        self._require_entries_allowed(still_eligible)
         if shadow and self.params.run_mode != "paper":
             raise RuntimeError("shadow trades are paper-only")
+        unfinished = self.repo.unfinished_trades()
+        existing = next((trade for trade in unfinished if trade.asset == pair.asset), None)
+        if existing is not None:
+            raise RuntimeError(f"{pair.asset} already has an unfinished trade {existing.id}")
         if (reason := self.admission_block(pair.asset, shadow=shadow)):
             raise RuntimeError(f"entry guard: {reason}")
-        if shadow:
-            trials = [t for t in self.repo.unfinished_trades() if (t.context or {}).get("shadow")]
-            if len(trials) >= self.params.selection_count:
-                raise RuntimeError("shadow trial capacity reached; waiting for an existing trial to close")
-        ok, why = (True, "") if shadow else self.portfolio_room(pair)
-        if not ok:
-            raise RuntimeError(f"portfolio limit: {why}")
+        if shadow and sum(bool((t.context or {}).get("shadow")) for t in unfinished) >= self.params.selection_count:
+            raise RuntimeError("shadow trial capacity reached; waiting for an existing trial to close")
+        if not shadow:
+            ok, why = self.portfolio_room(pair, unfinished=unfinished)
+            if not ok:
+                raise RuntimeError(f"portfolio limit: {why}")
 
         p, now = self.params, self.clock.now()
         trade_id = self.repo.next_trade_id()
-        long_leg, short_leg = await self.provider.build(pair, trade_id, p)
         if p.target_leverage > p.max_allowed_leverage:
             raise RuntimeError("leverage above the locked 4x")
-        # Plan in whole lots that BOTH venues accept, before anything is recorded: the same quantity goes on each leg.
-        lb, sb = await asyncio.gather(long_leg.venue.get_order_book(long_leg.meta.symbol),
-                                      short_leg.venue.get_order_book(short_leg.meta.symbol))
-        prices = [x for x in (lb.best_ask, sb.best_bid, lb.best_bid, sb.best_ask) if x]
-        if not prices:  # audit 2026-11-13 (L5): max() of nothing raised ValueError and aborted the whole sweep
-            raise ExchangeRequestError(f"{pair.asset}: both order books are empty; cannot size the entry")
-        ref_price = max(prices)
-        try:
-            plan = make_lot_entry_plan(p.target_notional_per_leg_usd, p.twap_max_child_notional_usd,
-                                       p.twap_entry_duration_minutes, now,
-                                       lot=common_lot(long_leg.meta.qty_step, short_leg.meta.qty_step), price=ref_price)
-        except ValueError as exc:
-            raise RuntimeError(f"cannot size both legs equally: {exc}") from exc
+        if instant is None:
+            long_leg, short_leg = await self.provider.build(pair, trade_id, p)
+            # Plan in whole lots that BOTH venues accept, so the same quantity goes on each leg.
+            lb, sb = await asyncio.gather(long_leg.venue.get_order_book(long_leg.meta.symbol),
+                                           short_leg.venue.get_order_book(short_leg.meta.symbol))
+            prices = [x for x in (lb.best_ask, sb.best_bid, lb.best_bid, sb.best_ask) if x]
+            if not prices:
+                raise ExchangeRequestError(f"{pair.asset}: both order books are empty; cannot size the entry")
+            try:
+                plan = make_lot_entry_plan(p.target_notional_per_leg_usd, p.twap_max_child_notional_usd,
+                                           p.twap_entry_duration_minutes, now,
+                                           lot=common_lot(long_leg.meta.qty_step, short_leg.meta.qty_step),
+                                           price=max(prices))
+            except ValueError as exc:
+                raise RuntimeError(f"cannot size both legs equally: {exc}") from exc
+        else:
+            if not self.supports_manual_paper:
+                raise RuntimeError("Manual entry is available only in paper mode.")
+            long_leg, short_leg = self.provider.build_verified(pair, trade_id, p, instant.metas)
+            if not all(isinstance(leg.venue, PaperVenue) for leg in (long_leg, short_leg)):
+                raise RuntimeError("Manual entry requires two simulated exchange accounts.")
+            plan = instant.plan
         for leg in (long_leg, short_leg):
             await leg.venue.set_leverage(leg.meta.symbol, p.target_leverage)
         long_eq = (await long_leg.venue.get_account_equity()).equity_usd  # baselines BEFORE entry (section 32)
         short_eq = (await short_leg.venue.get_account_equity()).equity_usd
 
+        # Sizing and account reads can take time. Respect new entry blocks before recording or starting the trade.
+        self._require_entries_allowed(still_eligible)
+        if (reason := self.admission_block(pair.asset, shadow=shadow)):
+            raise RuntimeError(f"entry guard: {reason}")
+        if instant is not None and not self._instant_books_fresh(instant):
+            raise RuntimeError("The exchange quotes expired before entry. Try again for fresh quotes.")
+        plan_context = {"slices": plan.slices, "child": plan.child_notional, "interval_s": plan.interval.total_seconds(),
+                        "slice_qty": [str(q) for q in plan.slice_qty or ()]}
+        instant_context = {"manual": True, "entry_plan": plan_context} if instant is not None else {}
         self.repo.create_trade(
             id=trade_id, asset=pair.asset, run_mode=p.run_mode, long_venue=pair.long_leg.venue_name,
             short_venue=pair.short_leg.venue_name, long_symbol=long_leg.meta.symbol,
@@ -288,7 +339,7 @@ class TradeEngine:
             target_notional_per_leg=p.target_notional_per_leg_usd, leverage=p.target_leverage,
             baseline_long_equity=long_eq, baseline_short_equity=short_eq,
             context={"zero_delta": pair.model_dump(mode="json"), "params": p.model_dump(mode="json"),
-                      **decision_context, "shadow": shadow})
+                     **decision_context, "shadow": shadow, **instant_context})
         for state in (S.VALIDATING_HISTORY, S.DIRECT_VERIFYING, S.ENTRY_READY, S.ENTERING):
             self.repo.set_state(trade_id, state, "entry approved by validator")
         for leg in (long_leg, short_leg):
@@ -296,23 +347,98 @@ class TradeEngine:
 
         executor = self._executor(trade_id, long_leg, short_leg)
         active = ActiveTrade(trade_id, pair.asset, executor, now, plan, EdgeDecayMonitor(p), long_eq, short_eq,
-                              asset_class=decision_context.get("asset_class"),
-                              median_net_funding_per_hour_7d=pair.stats.median / 100 if pair.stats else None,
-                              state=S.ENTERING, pair=pair, shadow=shadow)
+                               asset_class=decision_context.get("asset_class"),
+                               median_net_funding_per_hour_7d=pair.stats.median / 100 if pair.stats else None,
+                               state=S.ENTERING, pair=pair, shadow=shadow, manual=instant is not None)
         active.unresolved = executor.pending_orders
         self._restore_economics(active, decision_context)
-        self.active[trade_id] = active
-        self.repo.acquire_lease(trade_id, self.owner)
-        self.repo.merge_context(trade_id, entry_plan={"slices": plan.slices, "child": plan.child_notional,
-                                                      "interval_s": plan.interval.total_seconds(),
-                                                      "slice_qty": [str(q) for q in plan.slice_qty or ()]})
-        first = plan.qty_for(0)
-        await self.notifier.alert(
-            "entry_started", f"{pair.asset} long {pair.long_leg.venue_name} / short {pair.short_leg.venue_name}: "
-            f"{plan.slices} slices of {first} (about ${plan.child_notional:.2f}) on EACH leg over "
-            f"{p.twap_entry_duration_minutes} min", trade_id=trade_id)
-        self._persist_accounts(active)
+        # Holding the new trade's step lock keeps the runner from racing the immediate attempt.
+        async with active.step_lock:
+            self.active[trade_id] = active
+            self.repo.acquire_lease(trade_id, self.owner)
+            if instant is None:
+                self.repo.merge_context(trade_id, entry_plan=plan_context)
+            mode = " immediately (manual paper)" if active.manual else f" over {p.twap_entry_duration_minutes} min"
+            await self.notifier.alert(
+                "entry_started", f"{pair.asset} long {pair.long_leg.venue_name} / short {pair.short_leg.venue_name}: "
+                f"{plan.slices} slices of {plan.qty_for(0)} (about ${plan.child_notional:.2f}) on EACH leg{mode}",
+                trade_id=trade_id)
+            self._persist_accounts(active)
+            if instant is not None:
+                await self._run_instant_entry(active, instant, still_eligible)
         return active
+
+    def _instant_books_fresh(self, entry: InstantPaperEntry) -> bool:
+        now = self.clock.now()
+        return all(book.age_ms(now) <= self.params.max_market_data_age_ms for book in entry.books)
+
+    async def _run_instant_entry(self, active: ActiveTrade, entry: InstantPaperEntry,
+                                 still_eligible: Callable[[], bool]) -> None:
+        """Consume each pre-allocated quote once. No scheduled entry or delayed top-ups on failure/recovery."""
+        reason = None
+        for leg, book, funding in zip(active.legs, entry.books, entry.funding, strict=True):
+            leg.venue.set_mark(leg.meta.symbol, book_mid(book))
+            if funding.next_funding_time is not None:
+                active.pending_funding[leg.role] = funding.next_funding_time, funding.funding_rate
+        try:
+            for idx, (lb, sb) in enumerate(entry.child_books):
+                if not self.kill.entries_allowed or not still_eligible():
+                    reason = "Manual entry was blocked before all orders could be simulated."
+                    break
+                if not self._instant_books_fresh(entry):
+                    reason = "The exchange quotes expired during the manual entry."
+                    break
+                long, short = active.legs
+                with long.venue.use_entry_quote(long.meta, lb), short.venue.use_entry_quote(short.meta, sb):
+                    result = await active.executor.entry_slice(idx, entry.plan.child_notional,
+                                                               quantity=entry.plan.qty_for(idx), exact_quantity=True)
+                active.entry_done += 1
+                self._record_slice(active, "entry", result, entry.plan.child_notional)
+                await self._sync_orders(active, positions=False)
+                self._persist_accounts(active)
+                if not result.fully_filled:
+                    reason = "The simulator could not fill the entire paired entry."
+                    break
+        except (ExchangeError, SliceTooSmall) as exc:
+            reason = self.notifier.scrub(str(exc)) or "The paired entry could not be simulated."
+
+        if not active.unresolved and active.entry_done == entry.plan.slices and reason is None:
+            # The persisted fills are the same quantities on both sides. Use the verified mids for the initial mark,
+            # then let the normal runner fetch fresh quotes and manage the position.
+            obs = Observation(observed_at=self.clock.now(), books=dict(zip(("long", "short"), entry.books, strict=True)))
+            exposures = {}
+            for leg, book in zip(active.legs, entry.books, strict=True):
+                role, mark = leg.role, book_mid(book)
+                qty = sum((fill.quantity for fill in active.ledger if fill.leg == role), D(0))
+                fees = sum((fill.fee for fill in active.ledger if fill.leg == role), D(0))
+                exposures[role] = qty * mark
+                obs.marks[role] = mark
+                active.last_marks[role] = (book.source_time or book.received_at, mark)
+                self.repo.upsert_leg(active.id, role, leg.venue.name, leg.meta.symbol,
+                                     filled_quantity=qty, filled_notional_usd=exposures[role], fees_usd=fees)
+            obs.delta = DeltaState(exposures["long"], exposures["short"])
+            obs.long_equity, obs.short_equity = (leg.venue.equity() for leg in active.legs)
+            active.last_obs, active.last_books = obs, obs.books
+            active.max_delta_usd = abs(obs.delta.net_usd)
+            self.repo.update_trade(active.id, max_delta_imbalance_usd=active.max_delta_usd)
+            self.repo.add_equity_snapshot(active.id, long_equity=obs.long_equity, short_equity=obs.short_equity,
+                                          long_ratio=obs.long_equity / active.baseline_long,
+                                          short_ratio=obs.short_equity / active.baseline_short,
+                                          net_delta_usd=obs.delta.net_usd)
+            self._set(active, S.HEDGED_OPEN, "manual paper entry complete and delta safe")
+            await self.notifier.alert("entry_completed", f"manual paper entry hedged: long ${obs.delta.long_usd:.2f} "
+                                       f"short ${obs.delta.short_usd:.2f}", trade_id=active.id)
+        else:
+            active.gate_wait = reason or "The simulator needs to reconcile its orders."
+            self.repo.merge_context(active.id, manual_entry_failure=active.gate_wait)
+            await self._stop_manual_entry(active)
+
+    async def _stop_manual_entry(self, active: ActiveTrade) -> None:
+        if active.unresolved:
+            return  # the risk loop reconciles before it decides how much to close
+        # Latch only; the risk loop can unwind without holding the new-trade admission lock on venue reads.
+        await self._begin_exit(active, "emergency",
+                               "manual_entry_incomplete" if active.ledger else "no_fills")
 
     def _executor(self, trade_id: str, long: Leg, short: Leg, *, heal_seq: int = 0) -> PairExecutor:
         for leg in (long, short):
@@ -814,6 +940,11 @@ class TradeEngine:
         now = self.clock.now()
         if active.unresolved:
             return  # entry work is paused until every order's state is known; risk management continues
+        if active.manual:
+            # The sole simulated entry attempt belongs to the HTTP request. Recovery may only unwind it.
+            await self._stop_manual_entry(active)
+            await self._run_exit(active)
+            return
         # Ending an entry sends no order, so it is allowed even while the kill switch pauses new entries.
         stop = active.entry_stop or self._entry_overdue(active, now)
         if stop is not None:
@@ -932,7 +1063,8 @@ class TradeEngine:
 
     async def _heal(self, active: ActiveTrade, state: TradeState, *, entry: bool) -> None:
         deadline = self.clock.now() + timedelta(milliseconds=self.params.delta_hedge_timeout_ms)
-        result = await active.executor.heal("entry" if entry and self.kill.entries_allowed else "exit", deadline)
+        result = await active.executor.heal(
+            "entry" if entry and not active.manual and self.kill.entries_allowed else "exit", deadline)
         await self._sync_orders(active)
         if result.healed:
             active.delta_unsafe_since = None
@@ -1371,6 +1503,7 @@ class TradeEngine:
         active.entry_delay = timedelta(seconds=float((row.context or {}).get("entry_delay_s", 0)))
         active.asset_class = (row.context or {}).get("asset_class")
         active.shadow = bool((row.context or {}).get("shadow"))
+        active.manual = bool((row.context or {}).get("manual"))
         pair_data = (row.context or {}).get("zero_delta")
         active.pair = PairAnalytics.model_validate(pair_data) if pair_data else None
         self._restore_economics(active, row.context or {})
@@ -1508,7 +1641,7 @@ class TradeEngine:
 
     def summary(self) -> list[dict[str, Any]]:
         out = []
-        for t in self.active.values():
+        for t in list(self.active.values()):
             o = t.last_obs
             out.append({"id": t.id, "asset": t.asset, "state": self.state_of(t).value, "exit_mode": t.exit_mode,
                         "entry_slices": f"{t.entry_done}/{t.entry_plan.slices}",

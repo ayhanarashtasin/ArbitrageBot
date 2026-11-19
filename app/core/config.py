@@ -1,10 +1,10 @@
 """Settings loaded from environment variables (and an optional local .env file)."""
 
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # LOCKED REQUIREMENTS (project.md sections 8 and 9)
 LOCKED_MIN_VOLUME_USD = Decimal("5000000")
@@ -18,6 +18,8 @@ class ZeroDeltaSettings(BaseSettings):
 
     enabled: bool = True
     source: Literal["dash", "postgres"] = "dash"
+    # Exact Zero Delta venue labels, not exchange-name prefixes. Empty = unrestricted discovery.
+    allowed_venues: Annotated[list[str], NoDecode] = Field(default_factory=list)
     database_url: SecretStr | None = None
     db_query_timeout_seconds: float = Field(default=12, gt=0, lt=15)
     db_connect_timeout_seconds: int = Field(default=5, ge=1, le=10)
@@ -61,6 +63,26 @@ class ZeroDeltaSettings(BaseSettings):
         names = ("db_volume_unit", "db_funding_unit", "db_interval_unit", "db_timestamp_unit",
                  "db_funding_kind", "db_datetime_utc")
         return ["ZERO_DELTA_" + n.upper() for n in names if getattr(self, n) is None]
+
+    @field_validator("allowed_venues", mode="before")
+    @classmethod
+    def _allowed_venues(cls, v):
+        from app.providers.zerodelta.venues import venue_key
+        entries = v.split(",") if isinstance(v, str) else v
+        names, seen = [], set()
+        for entry in entries:
+            name = entry.strip()
+            if not name:
+                continue
+            key = venue_key(name)
+            if not key:
+                raise ValueError("ZERO_DELTA_ALLOWED_VENUES must contain exact venue names")
+            if key not in seen:
+                names.append(name)
+                seen.add(key)
+        if entries and not names:
+            raise ValueError("ZERO_DELTA_ALLOWED_VENUES contains no venue names; use an empty list to allow all")
+        return names
 
     @field_validator("min_avg_24h_volume_usd")
     @classmethod

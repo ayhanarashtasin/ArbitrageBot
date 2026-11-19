@@ -15,7 +15,7 @@ it came from (`explicit` or `paper_default`) so a report can never pass a defaul
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 D = Decimal
@@ -89,7 +89,7 @@ DESIGN_DEFAULTS: dict[str, tuple[object, str]] = {
     # 60 + refresh minute + grace minutes of allowed age).
     "zero_delta_max_age_seconds": (1800, "Zero Delta data older than this blocks new entries (one sweep cycle + margin)"),
     "zero_delta_history_max_lag_hours": (D(3), "hourly chart data whose newest point is older than this is stale"),
-    "selection_count": (3, "how many best pairs are selected each scan (1 to 3 recommended)"),
+    "selection_count": (3, "how many pairs are highlighted and replayed each scan; also the shadow trial capacity"),
     "selection_metric": ("mean", "pairs are ranked by their 7-day average funding edge; 'median' is the alternative"),
     "simulation_slippage_bps": (D(2), "assumed slippage per fill in the 7-day simulation (each leg, entry and exit)"),
     # Zero Delta groups markets by ticker, and a ticker can name two different assets (live 2026-09-30: "BB" is
@@ -100,12 +100,12 @@ DESIGN_DEFAULTS: dict[str, tuple[object, str]] = {
     "sweep_concurrency": (2, "coins fetched from Zero Delta at the same time: gentle on its servers"),
     "sweep_delay_seconds": (D("0.3"), "pause after each coin request, to stay well inside Zero Delta's rate limits"),
     "paper_account_equity_multiple": (D(1), "simulated equity per side = notional / leverage x this; 1 = a true 4x account"),
-    "selection_one_per_asset": (True, "each selected pair is a different coin, so three picks are three opportunities"),
-    "selection_require_live_edge": (True, "a pick's current funding edge must still be positive, not only its 7-day average"),
+    "selection_one_per_asset": (True, "show one highlighted pair per coin; entry checks can consider alternatives"),
+    "selection_require_live_edge": (True, "a candidate's provider funding snapshot must still have a positive edge"),
     "earnings_blackout_days": (3, "the task spec: no stock trade within 2-3 days of earnings; 3 is the cautious end"),
     "entry_slice_gates": (True, "the 8 h median-funding spread rule and low-vol score are re-checked before EVERY TWAP slice"),
-    "watch_interval_seconds": (60, "selected pairs that are waiting for low volatility are re-checked every minute"),
-    "shadow_paper_enabled": (True, "selected pairs also get rule-only forward paper trials when the net-edge or portfolio gate blocks"),
+    "watch_interval_seconds": (60, "waiting entry candidates are rechecked on this cadence"),
+    "shadow_paper_enabled": (True, "eligible pairs also get rule-only forward paper trials when the net-edge or portfolio gate blocks"),
     "zero_delta_mismatch_tolerance_per_hour": (D("0.00002"), "fraction/h (0.002 %/h, about 17 % APR) before ZERO_DELTA_EXCHANGE_MISMATCH"),
 }
 
@@ -211,8 +211,10 @@ class TradingSettings(BaseSettings):
     database_url: str = "sqlite:///data/arbitrage.db"
     admin_api_token: str | None = None
     telegram_enabled: bool = False
-    telegram_bot_token: str | None = None
+    telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = None
+    telegram_commands_enabled: bool = False
+    telegram_allowed_user_id: str | None = None  # private-chat sender; not inferred from the alert destination
     # Lowest severity sent to Telegram (every alert is still stored and logged): info | warning | critical
     telegram_min_severity: Literal["info", "warning", "critical"] = "info"
 

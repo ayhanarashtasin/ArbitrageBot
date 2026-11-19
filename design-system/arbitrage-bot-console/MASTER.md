@@ -10,7 +10,8 @@ are not allowed on this page.
 
 - **Self-contained page.** No web fonts, CDNs, external scripts or stylesheets (`tests/unit/test_dashboard.py`
   enforces this). Icons are inline SVG.
-- **Read-only.** The page only reads `/api/*`. It never calls an admin endpoint.
+- **Read-only by default.** The sole write control is Market's confirmed manual paper entry on the direct dashboard.
+  It requires the operator token, which is not stored by the page. Live mode and monitoring embeds cannot use it.
 - **Semantic tokens only.** Components use the CSS variables below and never raw hex.
 
 ## Style

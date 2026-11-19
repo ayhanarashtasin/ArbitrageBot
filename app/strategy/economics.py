@@ -71,7 +71,7 @@ def forecast_cashflows(
     *, now: datetime, entries: tuple[tuple[datetime, Decimal], ...], exit_start: datetime,
     exit_minutes: int, child_cap: Decimal, long_book: OrderBook, short_book: OrderBook,
     long_funding: FundingInfo, short_funding: FundingInfo, long_fee: Decimal, short_fee: Decimal,
-    conservative_edge_per_hour: Decimal,
+    conservative_edge_per_hour: Decimal, instant_entry: bool = False,
 ) -> CashflowForecast:
     """Project a NEW incremental hedge, not the entire existing position.
 
@@ -101,9 +101,10 @@ def forecast_cashflows(
         return CashflowForecast(True, "no_earning_exposure")
     quantity = sum((q for _, q in planned), D(0))
     quote_qty = max(q for _, q in planned)
+    entry_qty = quantity if instant_entry else quote_qty
     prices = (
-        vwap_for_quantity(long_book, Side.BUY, quote_qty),
-        vwap_for_quantity(short_book, Side.SELL, quote_qty),
+        vwap_for_quantity(long_book, Side.BUY, entry_qty),
+        vwap_for_quantity(short_book, Side.SELL, entry_qty),
         vwap_for_quantity(long_book, Side.SELL, quote_qty),
         vwap_for_quantity(short_book, Side.BUY, quote_qty),
     )
