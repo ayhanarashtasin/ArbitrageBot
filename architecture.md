@@ -353,13 +353,18 @@ venue/account evidence, and missing paper history cannot be reconstructed by inv
 - `/health` reports operational component health, **not profitability**. `/state` shows mode, kill switch,
   entry guard blocks, active trades and unconfigured controls. `/api/overview` includes guard settings,
   runtime request/loop diagnostics, discovery evidence and stale/unavailable markers.
-- Dashboard HTML is self-contained. Its only write is the authenticated, paper-only Market entry; polling is read-only.
+- Dashboard HTML is self-contained. Its only write is the authenticated, paper-only Market entry (manual policy, §84); polling is read-only.
 - Admin POST routes require `X-Admin-Token`; kill controls also take actor/reason. Token absence disables them. The CLI reads
   the token privately rather than placing it in shell arguments.
-- Optional Telegram `/open COIN` uses the same paper-only Market entry. The runner long-polls outbound in its own
-  task and accepts only fresh, original private messages from the configured numeric user. It durably claims an
-  update before execution; a redelivery or restart is never a reason to enter again. Polling outages are advisory,
-  and outbound alert delivery is a separate setting.
+- Optional Telegram commands (`app/notifications/telegram_commands.py`, project.md §85). The runner long-polls
+  outbound in its own task and accepts only fresh, original private messages and button taps from the configured
+  numeric user. `/open paper|live COIN` answers with one button per Market route; a tap (single use, two minutes,
+  matched again by venues) calls `Scanner.open_route`, the same manual entry as Market's Open Trade (§84: only
+  `MANUAL_SAFETY_CHECKS` block). Paper fills inside the request; live goes through `TradeEngine.open_manual_live`, a
+  zero-duration $100-slice plan run by the risk loop. `/close` calls `TradeEngine.request_close` (exit mode
+  `manual`). Slow work runs in background tasks so `/flatten` is never queued behind it. State-changing messages
+  (`/pause`) are claimed durably; menus live in memory, so a restart expires every button. Polling outages are
+  advisory, and outbound alert delivery is a separate setting.
 - New `logs/bot.log` and `logs/http.log` timestamps are UTC with `Z`; older unzoned log lines retain their
   original server-local clock. Bot alerts identify their trade. Files rotate and secret query values are masked.
 - Docker Compose supplies PostgreSQL, binds the API to localhost and explicitly forces paper/live-disabled mode.

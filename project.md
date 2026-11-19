@@ -1036,8 +1036,9 @@ Automatic entry duration = 6 hours
 TWAP_ENTRY_DURATION_MINUTES=360
 ```
 
-The authenticated manual paper entry in §84 is the only scheduling exception. It does not change the automatic
-entry setting or the child cap.
+Manual entries (§84) are the only scheduling exception: paper fills them at once, and live sends their $100 slices
+back to back (USER CHANGE 2026-11-19: the operator's own trade opens "immediately", "no matter what rules"). Neither
+changes the automatic entry setting or the child cap.
 
 Maximum child order:
 
@@ -1722,7 +1723,8 @@ EMERGENCY_FLATTEN
 
 `EMERGENCY_FLATTEN` cancels entry work and begins protected closing of existing positions.
 
-Require explicit authenticated action.
+Require explicit authenticated action. The admin API (operator token) and the allowlisted Telegram chat (§85, actor
+`telegram:<user id>`) both qualify: Telegram `/pause` acts at once; `/resume` and `/flatten` need a confirm tap.
 
 ---
 
@@ -2786,26 +2788,53 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
 
 ---
 
-# 84. USER-REQUESTED IMMEDIATE MANUAL PAPER ENTRY
+# 84. USER-REQUESTED MANUAL ENTRY (PAPER 2026-11-18; LIVE AND RULES CHANGED 2026-11-19)
 
-- Add **Entry → Open Trade** beside **Tradable** in the direct Market dashboard. Confirm the exact published route
-  and use the configured per-leg size; require the operator token. Never use a live client for this action.
-- Verify the pair against fresh exchange data and enforce the existing history, spread, volatility, profitability,
-  portfolio, one-trade-per-coin and kill-switch checks. Do not wait for an automatic scan or watch retry.
-- Simulate both equal-base legs immediately as a batch of capped paired children, consuming the quoted depth only
-  once. Keep the $100 child cap and the six-hour schedule for automatic entries. Do not queue unfinished manual
-  entry orders on failure or after restart; reconcile and unwind incomplete attempts.
-- Label these trades as manual, count them in the same paper risk limits, and keep them out of automatic performance
-  and forward-trial statistics. Use the usual post-entry monitoring and exits.
+- A manual trade is the operator's decision. On 2026-11-19 the user asked for manual trades that open
+  "immediately" and "no matter what rules", in paper and in live mode, while the automatic bot keeps trading.
+- Sources: **Entry → Open Trade** beside **Tradable** in Market (paper only, operator token) and Telegram
+  `/open paper|live COIN` (§85). Each opens one exact published route (coin, long venue, short venue) at the
+  configured per-leg size, in the bot's own mode only. Do not wait for an automatic scan or watch retry.
+- Read fresh exchange data for both legs first. Only these can stop a manual trade (`MANUAL_SAFETY_CHECKS` in
+  `app/workers/scanner.py`): tradable linear perpetuals on both venues, fresh books, the same underlying on both legs
+  (`MAX_LEG_PRICE_GAP_PCT`), equal quantities that the visible books can fill (one $100 child in live, the whole
+  position in paper), the venues' minimum sizes and a live venue's own pre-trade check; plus the kill switch (paused
+  or flattening), a blocked bot (`block_new_trades`, live venue readiness) and one unfinished trade per coin.
+- Every other entry check is not enforced: profit and net edge, funding sign and median, the spread rule, volatility,
+  history coverage, Zero Delta freshness and agreement, earnings, the loss guards, the portfolio limits, the slippage
+  limit (user choice 2026-11-19) and the depth multiplier. Failed checks are saved with the trade
+  (`decision.rules_ignored`) and shown to the operator.
+- Paper: simulate both equal-base legs immediately as a batch of capped paired children, consuming the quoted depth
+  only once. Do not queue unfinished manual paper orders on failure or after restart; reconcile and unwind them.
+- Live: the normal paired entry in $100 slices, every slice due now and sent by the risk loop (a step every 2 s). An
+  entry that cannot finish within 5 minutes ends early and keeps what it holds, hedged. A restart continues it within
+  those 5 minutes; a manual live trade is never unwound just for being incomplete.
+- Label these trades as manual, with their mode. They take none of the bot's trade slots (`MAX_CONCURRENT_TRADES`)
+  and never count toward its loss guards, but their notional counts toward the money limits the bot checks for its
+  own trades. Keep them out of automatic performance and forward-trial statistics. Use the usual post-entry
+  monitoring and exits (user choice 2026-11-19: the same exits as the bot's trades, plus `/close`, §85).
 
 ---
 
-# 85. USER-REQUESTED TELEGRAM PAPER ENTRY
+# 85. USER-REQUESTED TELEGRAM COMMANDS (PAPER 2026-11-18; REDESIGNED 2026-11-19)
 
-- `/open COIN` in the allowlisted user's private Telegram chat is the request itself. Do not require a second
-  confirmation message. The command selects the highest-ranked fresh tradable Market route for the exact symbol
-  and follows the same immediate paper entry, checks and limits as §84. No live access, no waiting for a scan.
-- Commands are explicitly enabled and off by default. Use a numeric sender/chat allowlist; forwarded, edited,
-  stale, replayed and non-private messages cannot trade. Claim updates durably before attempting an entry.
-- Poll Telegram independently of the scanner and risk loop, and report the result without exposing any credential.
-  Save Telegram as the operator action's source, not as a separate execution or risk policy.
+- Commands are explicitly enabled and off by default (`TELEGRAM_COMMANDS_ENABLED`, `TELEGRAM_ALLOWED_USER_ID`). Only
+  that user's private chat counts: forwarded, edited, stale (over 60 s), replayed and non-private messages cannot
+  act. Poll Telegram independently of the scanner and risk loop; report without exposing any credential.
+- The mode is part of the command and must match the bot's own `RUN_MODE`: `/open paper COIN` on a paper bot,
+  `/open live COIN` on a live bot. A mismatch is refused and nothing is sent. No command switches modes or changes
+  size or leverage. Every reply starts with `[PAPER]` or `[LIVE]`, and so do alerts delivered to Telegram.
+- `/open MODE COIN` never picks a route itself (a coin can have several, e.g. INIT on Bybit/OKX, Binance/OKX and
+  Bybit/Binance): it lists every route of the coin in the current Market as buttons naming the mode and both venues,
+  with the size per leg. The tap is the instruction. Buttons work once and expire after 2 minutes; the route is found
+  again in the current Market by its venues (never by rank or snapshot id), and if it is gone nothing is opened.
+  The trade then follows §84.
+- Real-money commands (`/open live`, `/resume`) also need `TELEGRAM_LIVE_COMMANDS_ENABLED=true`, on top of the live
+  gate (§58). `/pause`, `/close` and `/flatten` reduce risk and are always available.
+- `/close [TRADE_ID]` lists the open trades as buttons. The tap starts a manual exit: the normal paired reduce-only
+  exit with every slice due now. It works while entries are paused, stops an entry still running, and is refused
+  while the trade is being repaired, needs a human or has unconfirmed orders.
+- `/pause` pauses all new entries (automatic and manual) at once. `/resume` and `/flatten` need a confirm tap;
+  `/resume` also clears a latched flatten. These are recorded with the actor `telegram:<user id>` (§50).
+- Read-only: `/help`, `/status`, `/pairs [COIN]`, `/trades`. The "/" menu is set for the operator's chat only.
+- Save Telegram as the operator action's source, not as a separate execution or risk policy.

@@ -130,7 +130,7 @@ market window. These are representative observations, not a guarantee for every 
 | Execute | Paired 6 h TWAP, at most $100 per leg per slice, both legs concurrent, hedge repair, idempotent order ids | `app/execution` |
 | Protect | Equity, margin, liquidation, delta, connectivity; 30 % controlled exit, 10 % emergency exit, kill switch | `app/risk` |
 | Account | Funding, fees, slippage estimate and P&L reported separately; full audit trail | `app/accounting`, `app/persistence` |
-| Operate | Health, state, authenticated kill switch, Telegram alerts and paper commands, restart recovery | `app/api`, `app/workers`, `app/notifications` |
+| Operate | Health, state, authenticated kill switch, Telegram alerts and paper/live commands, restart recovery | `app/api`, `app/workers`, `app/notifications` |
 | Trade live | Signed order and account clients for Binance, Bybit, MEXC, BloFin and Bitget (USDT-margined perps, one-way mode, market orders), read-only readiness check | `app/exchanges/private`, `app/execution/live.py`, `app/tools/live_check.py` |
 
 Paper mode uses **real market data** and a **simulated account** (fills walk the real order book, with fees,
@@ -315,7 +315,7 @@ python -m app.tools.admin clear-flatten --reason "incident resolved"
 
 The CLI uses the localhost API. Clearing a flatten leaves entries paused; resume is a separate action.
 
-### Open paper trades from Telegram
+### Trade from Telegram (paper or live)
 
 Use a dedicated bot from [BotFather](https://t.me/BotFather). If its token has been pasted into chat or committed,
 revoke it in BotFather and use the replacement. In the bot's private `.env`, set:
@@ -324,17 +324,38 @@ revoke it in BotFather and use the replacement. In the bot's private `.env`, set
 TELEGRAM_COMMANDS_ENABLED=true
 TELEGRAM_ALLOWED_USER_ID=<your numeric Telegram user ID>
 TELEGRAM_BOT_TOKEN=<replacement token from BotFather>
+# Live bots only: real-money /open live and /resume also need
+TELEGRAM_LIVE_COMMANDS_ENABLED=true
 ```
 
-Restart in **paper mode**, open the bot's private chat, and send `/start` for help or `/open INIT` to attempt an
-entry. There is **no confirmation step**. The command picks the highest-ranked fresh tradable Market pair for
-that exact symbol, checks it immediately, then replies with the paper trade ID and exchanges or the reason it
-didn't open. It never waits for a new scan, bypasses no entry/portfolio checks, and cannot send live orders.
-Expired, replayed, forwarded, edited, group, and other users' messages cannot open trades.
+Restart, open the bot's private chat and send `/help`. Every reply starts with `[PAPER]` or `[LIVE]`: the bot's own
+mode (`RUN_MODE`). One bot process runs one mode; Telegram never switches it.
 
-Commands use outbound HTTPS polling; no public webhook is needed. Do not run another poller or webhook on the same
-bot token. Check `telegram_commands` under Settings or `/health` if the bot isn't responding. For optional trade alerts
-as well, set `TELEGRAM_ENABLED=true` and `TELEGRAM_CHAT_ID` separately (your numeric user ID for a private chat).
+| Command | What it does |
+|---|---|
+| `/open paper INIT` | Lists every INIT route in the Market as buttons (for example Long Bybit USDT / Short OKX, Long Binance USDT / Short OKX). Tap one to open a paper trade on exactly that route, filled at once. Works only on a paper bot. |
+| `/open live INIT` | The same with real money, on a live bot with `TELEGRAM_LIVE_COMMANDS_ENABLED=true`: $100 paired orders sent back to back, usually finished within a minute. |
+| `/close` or `/close arb0123` | Lists open trades as buttons; the tap closes that trade now with paired reduce-only orders. |
+| `/trades` | Open trades with venues, state and entry progress. |
+| `/pairs` or `/pairs INIT` | The best routes now, or every route of one coin. |
+| `/status` | Mode, the new-trade switch, open trades against the bot's limit, Market time, health. |
+| `/pause` | Stops all new trades (automatic and manual). Open trades keep being managed and can still close. |
+| `/resume` | Allows new trades again (confirm tap; also clears an emergency flatten). |
+| `/flatten` | Emergency: closes every trade as fast as possible (confirm tap). |
+
+A manual trade is your decision, so it skips the bot's strategy rules and limits: profit, funding, spread,
+volatility, history, loss guards, trade count, slippage. Only safety checks can stop it: fresh prices, the same coin on
+both exchanges, books that can fill both legs equally, the exchanges' minimum sizes, the kill switch and one trade per
+coin. The reply lists the rules it ignored. Manual trades don't use the bot's trade slots, so the automatic bot keeps
+trading beside them, but their money counts toward the notional limits. They exit like the bot's trades (edge decay,
+maximum hold, risk exits) or when you `/close` them. Market's **Open Trade** button follows the same policy, paper only.
+
+Buttons work once and expire after two minutes; a tapped route is looked up again in the current Market, and nothing
+opens if it is gone. Expired, replayed, forwarded, edited, group and other users' messages cannot act. Commands use
+outbound HTTPS polling; no public webhook is needed. Do not run another poller or webhook on the same bot token (a paper
+bot and a live bot running at the same time need two BotFather bots). Check `telegram_commands` under Settings or
+`/health` if the bot isn't responding. For trade alerts as well, set `TELEGRAM_ENABLED=true` and `TELEGRAM_CHAT_ID`
+(your numeric user ID for a private chat); they carry the same `[PAPER]`/`[LIVE]` tag.
 
 ### Logs
 
