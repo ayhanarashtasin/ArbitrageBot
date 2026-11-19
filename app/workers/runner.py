@@ -226,7 +226,11 @@ class Runner:
                 self._step_started.pop(active.id, None)
             if active.id not in self.engine.active:
                 break
-            delay = 1 if active.exit_mode == "emergency" else (
+            # The operator's own close (and a manual live entry) is "now": a slice every 2 s, not every 5 s. Not 1 s:
+            # several venue calls per step, and Bybit throttles the shared IP (audit 2026-11-16).
+            operator_now = ((active.exit_mode == "manual" and active.state is TradeState.EXITING)
+                            or (active.manual_live and active.state is TradeState.ENTERING))
+            delay = 1 if active.exit_mode == "emergency" else 2 if operator_now else (
                 5 if active.state in (TradeState.ENTERING, TradeState.EXITING, TradeState.DEGRADED,
                                       TradeState.RECONCILING, TradeState.ERROR) else 15)
             await self._sleep(delay)

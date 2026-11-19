@@ -162,6 +162,12 @@ LIVE_FUNDING_RECONCILE_WINDOW = timedelta(hours=24)
 DISCONNECT_REALERT = timedelta(minutes=10)
 # Risk reasons that mean this cycle's own observation of a venue failed (as opposed to, say, an unresolved order).
 _OBSERVATION_FAILURES = ("_venue_unreachable", "equity_unknown")
+# The operator's /close waits at most this long for the trade's current step (an order in flight) to finish.
+MANUAL_CLOSE_LOCK_SECONDS = 30
+
+
+class ManualCloseRefused(RuntimeError):
+    """The operator's close request cannot start now; the message says why in plain words."""
 
 
 def _observation_failed(decision: RiskDecision) -> bool:
@@ -1084,6 +1090,42 @@ class TradeEngine:
                                       severity="warning", trade_id=active.id)
 
     # ---- exit -------------------------------------------------------------------------------
+    async def request_close(self, trade_id: str, *, actor: str) -> str:
+        """The operator closes one trade now (project.md section 85), in paper or live mode and even while new entries
+        are paused: the normal paired reduce-only exit, with every slice due at once. An entry still running stops.
+
+        Returns "closing", or "already_closing" when an emergency or manual exit is already running. Raises
+        ManualCloseRefused with a plain reason when the trade cannot be closed this way right now."""
+        active = self.active.get(trade_id)
+        if active is None:
+            raise ManualCloseRefused(f"{trade_id} is not an open trade of this bot.")
+        try:
+            async with asyncio.timeout(MANUAL_CLOSE_LOCK_SECONDS):
+                await active.step_lock.acquire()  # never interleave with a risk step or an entry in progress
+        except TimeoutError:
+            raise ManualCloseRefused(f"{trade_id} is busy with an order. Try /close again in a moment.") from None
+        try:
+            state = self.state_of(active)
+            if state in TERMINAL:
+                raise ManualCloseRefused(f"{trade_id} is already closed.")
+            if state is S.MANUAL_INTERVENTION_REQUIRED:
+                raise ManualCloseRefused(f"{trade_id} needs manual intervention on the server.")
+            if state in (S.DEGRADED, S.RECONCILING, S.ERROR):
+                raise ManualCloseRefused(f"{trade_id} is being repaired ({state.value}). Try /close again shortly, "
+                                         "or use /flatten.")
+            if state is S.EXITING and active.exit_mode in ("emergency", "manual"):
+                return "already_closing"
+            if state not in (S.ENTERING, S.HEDGED_OPEN, S.EXIT_PENDING, S.CONTROLLED_EXIT, S.EXITING):
+                raise ManualCloseRefused(f"{trade_id} cannot be closed while it is {state.value}.")
+            if active.unresolved:
+                raise ManualCloseRefused(f"{trade_id} has orders still being confirmed. Try /close again in a few "
+                                         "seconds.")
+            await self._begin_exit(active, "manual", "manual_close")
+            self.repo.audit("manual_close", {"actor": actor, "from_state": state.value}, trade_id)
+            return "closing"
+        finally:
+            active.step_lock.release()
+
     async def _begin_exit(self, active: ActiveTrade, mode: str, reason: str) -> None:
         state = self.state_of(active)
         if mode == "emergency":
@@ -1103,6 +1145,9 @@ class TradeEngine:
         elif mode == "controlled":
             plan = make_exit_plan(notional, p.twap_max_child_notional_usd, p.controlled_exit_duration_minutes * 60, now)
             waypoint = S.CONTROLLED_EXIT
+        elif mode == "manual":  # the operator's /close: $100 paired reduce-only slices, every one due now
+            plan = make_exit_plan(notional, p.twap_max_child_notional_usd, 0, now)
+            waypoint = S.EXIT_PENDING if state is S.HEDGED_OPEN else None
         else:
             plan = make_exit_plan(notional, p.twap_max_child_notional_usd, p.normal_exit_duration_minutes * 60, now)
             waypoint = S.EXIT_PENDING if state is S.HEDGED_OPEN else None
@@ -1645,7 +1690,9 @@ class TradeEngine:
             state = self.state_of(t)
             if t.exit_mode == "emergency" and state is S.EXITING:
                 return 1.0
-            if state in (S.EXITING, S.ENTERING, S.DEGRADED, S.RECONCILING):
+            if (t.exit_mode == "manual" and state is S.EXITING) or (t.manual_live and state is S.ENTERING):
+                delay = min(delay, 2.0)  # the operator asked for it now
+            elif state in (S.EXITING, S.ENTERING, S.DEGRADED, S.RECONCILING):
                 delay = min(delay, 5.0)
         return delay
 

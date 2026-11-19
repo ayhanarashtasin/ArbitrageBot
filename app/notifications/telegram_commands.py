@@ -22,6 +22,7 @@ from app.core.clock import Clock
 from app.core.health import Health
 from app.domain.trade import TradeState
 from app.exchanges.base import ExchangeError
+from app.execution.engine import ManualCloseRefused
 from app.notifications.entry_messages import ENTRY_CHECK_MESSAGES
 from app.persistence.repository import DB_OUTAGE_ERRORS, Repository
 from app.workers.scanner import ManualEntryRejected, Scanner
@@ -31,7 +32,9 @@ POLL_SECONDS = 20
 COMMAND_MAX_AGE_SECONDS = 60
 MENU_TTL_SECONDS = 120  # a button older than this is refused; the operator sends the command again
 MAX_MENUS = 20
+MAX_CHOICES = 10
 TOP_PAIRS = 10
+SETTLE_SECONDS = 180  # how long a reply waits for a started close (or live entry) to finish before saying "still"
 RESET_OFFSET_AFTER_SECONDS = 86400  # Telegram may use a new update-ID sequence after a week of inactivity
 TOKEN_PATTERN = re.compile(r"([1-9][0-9]{0,19}):[A-Za-z0-9_-]{1,128}")
 USER_ID_PATTERN = re.compile(r"[1-9][0-9]{0,15}")
@@ -51,7 +54,7 @@ class _TelegramFailure(RuntimeError):
 
 @dataclass
 class _Menu:
-    kind: str  # open | resume | flatten
+    kind: str  # open | close | resume | flatten
     options: list  # what each button means, by index
     created_at: float  # monotonic seconds
     message_id: int | None = None
@@ -77,7 +80,8 @@ def _money(value: Decimal) -> str:
 class TelegramCommands:
     def __init__(self, *, token: str, allowed_user_id: str, scanner: Scanner, repo: Repository,
                  clock: Clock, health: Health, transport: httpx.AsyncBaseTransport | None = None,
-                 live_trading: bool = False, monotonic: Callable[[], float] = time.monotonic):
+                 live_trading: bool = False, monotonic: Callable[[], float] = time.monotonic,
+                 settle_seconds: float = SETTLE_SECONDS, poll_seconds: float = 1.0):
         match = TOKEN_PATTERN.fullmatch(token)
         if match is None:
             raise ValueError("Set a valid TELEGRAM_BOT_TOKEN.")
@@ -94,10 +98,11 @@ class TelegramCommands:
         self._transport = transport
         self._live_trading = live_trading  # TELEGRAM_LIVE_COMMANDS_ENABLED: real-money opens need their own switch
         self._monotonic = monotonic
+        self._settle_seconds, self._poll_seconds = settle_seconds, poll_seconds
         self._menus: dict[str, _Menu] = {}
         self._tasks: set[asyncio.Task] = set()
         self._commands = {"start": self._help, "help": self._help, "status": self._status, "pairs": self._pairs,
-                          "trades": self._trades, "open": self._open, "pause": self._pause,
+                          "trades": self._trades, "open": self._open, "close": self._close, "pause": self._pause,
                           "resume": self._resume, "flatten": self._flatten}
 
     # ---- mode -----------------------------------------------------------------------------------
@@ -268,6 +273,9 @@ class TelegramCommands:
         if menu.kind == "open":
             await self._answer(client, query["id"], "Opening…")
             self._spawn(self._open_route(client, option, update["update_id"]))
+        elif menu.kind == "close":
+            await self._answer(client, query["id"], "Closing…")
+            self._spawn(self._close_trade(client, option))
         elif menu.kind == "resume":
             await self._answer(client, query["id"], "Resuming…")
             await self._do_resume(client, clear_flatten=option == "clear_flatten")
@@ -313,6 +321,7 @@ class TelegramCommands:
                 "/open live COIN – the same with real money (only on a bot running in live mode)\n"
                 "/pairs – the best routes now · /pairs COIN – every route for one coin\n"
                 "/trades – open trades\n"
+                "/close – close one trade now (tap to choose) · /close TRADE_ID\n"
                 "/status – mode, new-trade switch, open trades, health\n"
                 "/pause – stop all new trades (open trades are still managed)\n"
                 "/resume – allow new trades again\n"
@@ -469,6 +478,64 @@ class TelegramCommands:
             else:
                 await self._reply(client, f"{coin} {mode} entry did not complete ({trade.id}). "
                                   f"{trade.gate_wait or 'Check /trades or the dashboard.'}")
+
+    async def _close(self, client, args, update_id, sent_at) -> None:
+        if len(args) > 1 or (args and not TRADE_ID.fullmatch(args[0])):
+            await self._reply(client, "Use /close to choose a trade, or /close TRADE_ID, for example /close arb0123.")
+            return
+        trades = sorted(await self._open_trades(), key=lambda t: t.id)
+        if args:
+            trades = [t for t in trades if t.id.casefold() == args[0].casefold()]
+            if not trades:
+                await self._reply(client, f"No open trade {args[0]}. See /trades.")
+                return
+        if not trades:
+            await self._reply(client, "No open trades to close.")
+            return
+        more = f"\n(Showing {MAX_CHOICES} of {len(trades)}; use /close TRADE_ID for the others.)" \
+            if len(trades) > MAX_CHOICES else ""
+        await self._menu(client, "close", "Choose the trade to close. It closes now with paired reduce-only orders in "
+                         "$100 slices, usually within a minute; an entry still running stops." + more,
+                         [(f"Close {t.id} {t.asset} (Long {t.long_venue} / Short {t.short_venue})", t.id)
+                          for t in trades[:MAX_CHOICES]])
+
+    async def _settle(self, trade_id: str, done: Callable) -> bool:
+        """Wait (bounded) for the risk loop to finish what the operator started. False if it is still running."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settle_seconds
+        while not done(self._scanner.engine.active.get(trade_id)):
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(self._poll_seconds)
+        return True
+
+    async def _close_trade(self, client: httpx.AsyncClient, trade_id: str) -> None:
+        try:
+            started = await self._scanner.engine.request_close(trade_id, actor=self._actor())
+        except ManualCloseRefused as exc:
+            await self._reply(client, f"{trade_id} not closed: {exc}")
+            return
+        except (ExchangeError, *DB_OUTAGE_ERRORS):
+            await self._reply(client, f"{trade_id} not closed: exchange data or the database is unavailable. Nothing "
+                              "was sent. Try /close again, or /flatten in an emergency.")
+            return
+        except Exception as exc:  # noqa: BLE001 - always report; the trade keeps being managed either way
+            log.warning("Telegram close of %s could not start (%s)", trade_id, type(exc).__name__)
+            await self._reply(client, f"{trade_id}: the close did not start. Check /trades.")
+            return
+        await self._reply(client, f"{trade_id} is already closing." if started == "already_closing" else
+                          f"Closing {trade_id} now with paired reduce-only orders.")
+        if not await self._settle(trade_id, lambda a: a is None or a.state is TradeState.CLOSED):
+            await self._reply(client, f"{trade_id} is still closing. Check /trades.")
+            return
+        row = await self._repo.offload(self._repo.get_trade, trade_id)
+        pnl = (row.pnl or {}) if row is not None else {}
+        try:
+            result = (f" Result: {Decimal(pnl['total_realized_pnl']):+.2f} USD (funding "
+                      f"{Decimal(pnl['funding_pnl']):+.2f}, fees {Decimal(pnl['fees']):.2f}).")
+        except (KeyError, TypeError, ArithmeticError):
+            result = ""
+        await self._reply(client, f"Closed {trade_id}{f' ({row.asset})' if row is not None else ''}.{result}")
 
     def _ignored_note(self, ignored) -> str:
         """Manual trades skip the strategy rules; say which ones this trade broke, and what the exits will do."""
