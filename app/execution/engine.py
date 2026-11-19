@@ -147,6 +147,11 @@ MAX_CLEANUP_ATTEMPTS = 5
 STALE_BOOK_RETRY_SECONDS = 0.5
 # A venue that misses a cycle keeps its last price for the open-trade valuation this long, labelled with its age.
 LAST_KNOWN_PRICE_MAX_AGE = timedelta(minutes=5)
+# Display only: an open trade's result is current while its prices come from the latest check. A hedged trade is
+# re-priced every 15 s (runner._trade_loop), so judging it by the 3 s order-data limit labelled every result between
+# checks "last-known" and hid the exit-cost estimate (final check 2026-11-19). A price older than this means checks
+# stopped; it is then labelled with its age. Orders, slices and exits keep max_market_data_age_ms.
+CURRENT_PRICE_MAX_AGE = timedelta(seconds=60)
 # Stale data pauses slices at once, but the WARNING waits until the episode has lasted this long. Live 2026-10-02:
 # MEXC's cached snapshots crossed the 3 s limit for a single cycle about every 8 minutes (133 warnings in 17 h, each
 # cleared by the next cycle), which buried the alerts that needed attention.
@@ -1333,9 +1338,9 @@ class TradeEngine:
 
         Same ledger as the final P&L, so it converges to it: fees and funding already paid are included.
         How it was priced, "status":
-          live               both legs have a price from this cycle
-          last_known_prices  a leg's venue did not answer this cycle: its last price seen within
-                             LAST_KNOWN_PRICE_MAX_AGE is used, and its age is reported per leg
+          live               both legs were priced by the latest check, within CURRENT_PRICE_MAX_AGE
+          last_known_prices  a leg's venue did not answer the latest check, or checks stopped: its last price seen
+                             within LAST_KNOWN_PRICE_MAX_AGE is used, and its age is reported per leg
           unavailable        an open leg has no price recent enough. The total would leave that leg's whole
                              position out (a false loss or gain of its full notional), so callers must not show it.
         """
@@ -1346,7 +1351,7 @@ class TradeEngine:
             elapsed = max(0.0, (now - seen).total_seconds())
             if now - seen <= LAST_KNOWN_PRICE_MAX_AGE:
                 marks[role] = mark
-                if role not in current or elapsed * 1000 > self.params.max_market_data_age_ms:
+                if role not in current or now - seen > CURRENT_PRICE_MAX_AGE:
                     age[role] = elapsed
         pnl = compute_pnl(list(active.ledger), list(active.funding_ledger), residual_marks=marks)
         stale = {role: secs for role, secs in age.items() if role in pnl.priced_legs}
@@ -1641,16 +1646,20 @@ class TradeEngine:
                 active.forecast_exit_start = active.opened_at + timedelta(seconds=float(horizon * 3600))
 
     def estimated_close_costs(self, active: ActiveTrade) -> dict:
-        """Immediate executable close ESTIMATE, no network/order calls and no change to booked P&L."""
+        """Immediate executable close ESTIMATE, no network/order calls and no change to booked P&L.
+
+        Display only. It uses the books of the latest check (last_books also keeps a venue's book from before a missed
+        check), so it is shown exactly when live_valuation says "live" and the fees and depth are known."""
         fees, friction = D(0), D(0)
+        current = active.last_obs.marks if active.last_obs else {}
         for role in ("long", "short"):
             signed = sum(((D(1) if o.side == "BUY" else D(-1)) * o.quantity
                           for o in active.ledger if o.leg == role), D(0))
             if signed == 0:
                 continue
             book, rate = active.last_books.get(role), active.fee_fractions.get(role)
-            if (book is None or rate is None or not rate.is_finite() or rate < 0
-                    or book.age_ms(self.clock.now()) > self.params.max_market_data_age_ms):
+            if (book is None or role not in current or rate is None or not rate.is_finite() or rate < 0
+                    or book.age_ms(self.clock.now()) > CURRENT_PRICE_MAX_AGE.total_seconds() * 1000):
                 return {"status": "unavailable", "total": None, "fees": None, "friction": None}
             side = Side.SELL if signed > 0 else Side.BUY
             price = vwap_for_quantity(book, side, abs(signed))

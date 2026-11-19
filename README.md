@@ -263,8 +263,10 @@ stops that) and has one focused view per job. Every view has its own address, so
 | Decisions | `#/decisions` | recent exchange checks for all entry candidates, including alternatives (filter passed / waiting / turned down) |
 | Settings | `#/settings` | the rules from the specification, the paper-mode choices, the health of each part |
 
-Open trades show profit "so far" (valued at current prices, before closing costs). If an exchange misses an update,
-the value uses its last price (labelled with its age) and then shows "price unavailable" instead of a wrong number.
+Open trades show profit "so far" (valued at current prices, before closing costs). An open trade is re-priced every
+15 s; its page says when the prices were checked and estimates the cost of closing now. If an exchange misses an update,
+or the checks stop for a minute, the value uses its last price (labelled with its age) and then shows "price
+unavailable" instead of a wrong number.
 Rankings show their publication time in UTC. Exchange check times are separate from provider snapshots. A failed
 dashboard request is labelled and does not stop other panels from updating.
 The monitoring panels are read-only. The dashboard has a dark and a light theme, works from 390 px phones upwards,

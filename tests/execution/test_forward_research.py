@@ -168,6 +168,9 @@ def test_saved_selection_is_scored_once_a_week_later_with_its_original_rules():
     track = r.repo.selection_track_record()
     assert len(track) == 2 and all(x["result"]["net"] < 0 for x in track)
     assert all(x["result"]["notional_usd"] == float(original) for x in track)
+    # The pick-week estimate beside it is the pick's own replay, frozen when it was picked (it used to be n/a).
+    assert {x["kind"]: x["predicted"]["net"] for x in track} == {
+        kind: saved[kind][0]["simulation"]["net"] for kind in ("overall", "tradable")}
     assert r.repo.due_selections() == []
 
 
@@ -347,13 +350,16 @@ def test_a_venue_outage_never_shows_the_whole_leg_as_a_loss():
     a = w.engine.active["arb0001"]
     rt = SimpleNamespace(engine=w.engine, repo=w.repo)
     trade = w.repo.get_trade(a.id)
+    a.fee_fractions = {"long": Decimal("0.0005"), "short": Decimal("0.0005")}  # this world's venues publish no fees
     healthy = _pnl_numbers(rt, trade)
     assert healthy["status"] == "live" and abs(healthy["net"]) < 5
+    assert healthy["estimated_exit_costs"] is not None
     a.executor.long.venue.connected = False  # the long venue stops answering
     w.clock.advance(seconds=15)
     w.step()
     during = _pnl_numbers(rt, trade)
     assert during["status"] == "last_known_prices" and "long" in during["stale_legs_seconds"]
+    assert during["estimated_exit_costs"] is None  # never estimated from the book of a missed check
     assert abs(during["net"] - healthy["net"]) < 1  # the small real value, never minus the whole $500 leg
     w.clock.advance(minutes=6)
     w.step()

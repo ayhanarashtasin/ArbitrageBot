@@ -206,7 +206,11 @@ def test_stopped_observations_age_from_live_to_last_known_to_unavailable():
     a = w.engine.active["arb0001"]
     run(w.engine.observe(a))
     assert w.engine.live_valuation(a)[1]["status"] == "live"
-    w.clock.advance(seconds=10)
+    # A hedged trade is re-priced every 15 s: between checks the latest prices are current, not "last-known"
+    # (final check 2026-11-19: the 3 s order-data limit labelled every open trade last-known).
+    w.clock.advance(seconds=20)
+    assert w.engine.live_valuation(a)[1]["status"] == "live"
+    w.clock.advance(seconds=41)  # 61 s without a check: the checks stopped
     assert w.engine.live_valuation(a)[1]["status"] == "last_known_prices"
     w.clock.advance(hours=1)
     pnl, how = w.engine.live_valuation(a)

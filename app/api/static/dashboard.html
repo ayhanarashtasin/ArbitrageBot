@@ -719,10 +719,11 @@ function renderTrade() {
     filled = entry.filled ?? d.slices.filter(s => s.phase === "entry" && s.status === "FILLED").length,
     planned = entry.planned ?? d.entry_plan?.slices;
   const lines = [["Net funding", mm.funding], ["Price moves of the two legs", mm.price], ["Fees paid", mm.fees == null ? null : -mm.fees]];
+  const checked = mm.live && !mm.note ? Object.values(d.valuation_marks || {}).map(v => v.at).sort()[0] : null;
   setHTML($("td-hero"), `<div class="hero-row">
     <div class="card"><div class="muted" style="font-size:.84rem">${mm.live ? "Marked P&L before closing costs" : mm.status === "funding_pending" ? "Booked net P&L · funding reconciliation pending" : "Final recorded net P&L"}</div>
       <div class="big ${cls(mm.net)}" style="margin:8px 0">${signMoney(mm.net)}</div>
-      ${mm.live ? `<p class="note">After estimated immediate closing costs: <b class="${cls(mm.net_after_estimated_exit_costs)}">${signMoney(mm.net_after_estimated_exit_costs)}</b>. ${mm.estimated_exit_costs == null ? "Fresh executable exit depth or fees unavailable." : `Estimated closing cost ${money(mm.estimated_exit_costs)}; not a guaranteed fill.`}</p>` : ""}
+      ${mm.live ? `<p class="note">After estimated immediate closing costs: <b class="${cls(mm.net_after_estimated_exit_costs)}">${signMoney(mm.net_after_estimated_exit_costs)}</b>. ${mm.estimated_exit_costs == null ? "Fresh executable exit depth or fees unavailable." : `Estimated closing cost ${money(mm.estimated_exit_costs)}; not a guaranteed fill.`}${checked ? ` Prices checked ${ago(checked)}.` : ""}</p>` : ""}
       ${mm.note ? `<div class="chip warn" style="white-space:normal">${icon("warning")}${esc(mm.note)}</div>` : `<div class="muted" style="font-size:.84rem">Slippage estimate ${money(mm.slippage) || "$0.00"} is already inside the price line.</div>`}</div>
     <div class="card"><h2 style="margin-bottom:6px">Profit breakdown</h2><div class="lines">${lines.map(([k, v]) => `<div class="line"><span class="muted">${k}</span><span class="num ${cls(v)}">${signMoney(v)}</span></div>`).join("")}
       <div class="line total"><span>Net profit</span><span class="num ${cls(mm.net)}">${signMoney(mm.net)}</span></div></div></div>
@@ -830,14 +831,17 @@ function entryReason(d) {
 }
 
 /* ---------- the plan: identify, select, simulate, then verify and trade ---------- */
+/* "Already trading": the trade covering the coin (a manual trade or another route) is not this pick's own trial, so the
+   server sends no trade_id. Link the coin's open trade, as Market does. */
+const forwardTrade = r => r.forward?.trade_id || (r.forward?.status === "active" ? data.overview?.open_trade_by_asset?.[r.asset] : null) || null;
 function picksTable(rows, emptyText, metric) {
    if (!rows.length) return empty(esc(emptyText), "target");
   return table([["#", "num"], ["Coin"], ["Long"], ["Short"], [`7-day ${metricName(metric)} APR`, "num"], ["Provider snapshot APR", "num"], ["Positive hours", "num"], ["Replay (pick week)", "num"], ["Forward trial"], ["Availability"]],
-    rows.map(r => { const s = r.simulation;
+    rows.map(r => { const s = r.simulation, tid = forwardTrade(r);
       return `<tr><td class="num">${r.rank}</td><td><b>${esc(r.asset)}</b>${r.asset_class && r.asset_class !== "crypto" ? ` <span class="tag">${esc(r.asset_class.replace("_", " "))}</span>` : ""}</td><td>${esc(r.long)} <span class="sub">${esc((r.long_type || "").toLowerCase())}</span></td><td>${esc(r.short)} <span class="sub">${esc((r.short_type || "").toLowerCase())}</span></td>
          <td class="num ${cls(r.score_apr)}">${pct(r.score_apr)}</td><td class="num ${cls(r.now_apr)}">${pct(r.now_apr)}</td><td class="num">${fmt(r.steady * 100, 0)}%${r.spike_diagnostics?.largest_positive_contribution != null ? `<span class="sub">largest hour: ${fmt(r.spike_diagnostics.largest_positive_contribution * 100, 1)}% of positive edge</span><span class="sub">without largest: ${pct(r.spike_diagnostics.mean_without_largest_apr)} APR</span>` : ""}</td>
         <td class="num ${cls(s && s.net)}">${s ? signMoney(s.net) : "n/a"}<span class="sub">${s ? esc((s.exit_reason || "").replaceAll("_", " ")) + (s.price_checked ? "" : " · no prices") : "history unavailable"}</span></td>
-        <td>${!r.tradable ? `<span class="muted">—</span>` : fwdChip(r.forward)}${r.forward?.trade_id ? ` <a class="link" href="#/trades/${encodeURIComponent(r.forward.trade_id)}">${esc(r.forward.trade_id)}</a>` : ""}${r.tradable && r.forward?.reason && !r.forward?.trade_id ? `<span class="sub">${esc(plainList(r.forward.entry_wait || r.forward.reason).slice(0, 3).join(" · "))}</span>` : ""}</td>
+        <td>${!r.tradable ? `<span class="muted">—</span>` : fwdChip(r.forward)}${tid ? ` <a class="link" href="#/trades/${encodeURIComponent(tid)}">${esc(tid)}</a>` : ""}${r.tradable && r.forward?.reason && !tid ? `<span class="sub">${esc(plainList(r.forward.entry_wait || r.forward.reason).slice(0, 3).join(" · "))}</span>` : ""}</td>
         <td>${r.tradable ? `<span class="chip good">${icon("check-circle")}Tradable</span>` : `<span class="chip">${icon("prohibit")}Not tradable</span><span class="sub">${esc(r.why_not || "")}</span>`}</td></tr>`; }));
 }
 function renderEntryCandidates() {
@@ -861,10 +865,10 @@ function renderEntryCandidates() {
   setHTML(target, (blocked ? `<p class="note">New entries are paused or blocked. Existing trades are still managed.</p>` : "") +
     table([["#", "num"], ["Coin"], ["Long"], ["Short"], [`7-day ${metric} APR`, "num"], ["Provider snapshot APR", "num"],
       ["Latest exchange check"], ["Direct net funding APR", "num"], ["Forecast after costs", "num"], ["Entry status"]], rows.map(r => {
-      const c = r.check, f = r.forward;
+      const c = r.check, f = r.forward, tid = forwardTrade(r);
       const result = c?.outcome ? outChip(c.outcome) : c ? `<span class="chip warn">${icon("warning")}Data unavailable</span>` : "—";
       const pending = r.excluded_reason ? `<span class="chip">${icon("prohibit")}Not queued</span>`
-        : f?.trade_id ? `${fwdChip(f)} <a class="link" href="#/trades/${encodeURIComponent(f.trade_id)}">${esc(f.trade_id)}</a>`
+        : tid ? `${fwdChip(f)} <a class="link" href="#/trades/${encodeURIComponent(tid)}">${esc(tid)}</a>`
         : f?.status === "active" || f?.status === "set_aside" ? fwdChip(f) : wait(r) || fwdChip(f);
       const failed = c?.failed || [], reasons = distinctChecks(failed).map(plain);
       const why = r.excluded_reason || (f?.reason !== c?.failed?.join(", ") ? f?.reason : "");

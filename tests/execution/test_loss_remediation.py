@@ -205,6 +205,8 @@ def test_open_trade_close_estimate_includes_fees_and_becomes_unavailable_when_bo
     money = client.get("/api/trades/arb0001").json()["money"]
     assert money["estimated_exit_costs"] > 0
     assert money["net_after_estimated_exit_costs"] < money["net"]
-    r.clock.advance(seconds=10)
+    r.clock.advance(seconds=20)  # re-priced every 15 s: the latest check's books still give the estimate
+    assert client.get("/api/trades/arb0001").json()["money"]["estimated_exit_costs"] > 0
+    r.clock.advance(seconds=41)
     money = client.get("/api/trades/arb0001").json()["money"]
     assert money["estimated_exit_costs"] is None  # never promise a close from an old book

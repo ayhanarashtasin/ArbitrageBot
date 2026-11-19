@@ -106,6 +106,7 @@ class Repository:
         self._backlog: list[tuple] = []
         self._flushing = False
         self._kv_cache: dict[str, dict] = {}
+        self._pick_week: dict[int, dict | None] = {}  # selection id -> its frozen own-week replay {"net": ...}
         with self.session() as s:  # a database without saved picks has nothing to convert
             if s.get(m.KeyValue, SELECTIONS_MIGRATION_KEY) is None and s.scalar(select(m.Selection.id).limit(1)) is None:
                 s.add(m.KeyValue(key=SELECTIONS_MIGRATION_KEY, value={"status": "done", "end_id": 0},
@@ -623,13 +624,28 @@ class Repository:
                        m.Selection.short_venue, m.Selection.score_apr, m.SelectionScore.result)
                 .join(m.SelectionScore, m.SelectionScore.selection_id == m.Selection.id)
                 .order_by(m.Selection.id.desc()).limit(limit)).all()
+            self._load_pick_week(s, [row[0] for row in rows])
         out = []
         for sid, run_at, kind, asset, long_venue, short_venue, score_apr, result in rows:
             result = dict(result or {})
             score_kind = result.pop("kind", None)
             out.append({**result, "id": sid, "picked_at": _iso_utc(run_at), "kind": kind, "score_kind": score_kind,
-                        "asset": asset, "long": long_venue, "short": short_venue, "score_apr": float(score_apr)})
+                        "asset": asset, "long": long_venue, "short": short_venue, "score_apr": float(score_apr),
+                        "predicted": self._pick_week.get(sid)})
         return out
+
+    def _load_pick_week(self, s: Session, ids: list[int]) -> None:
+        """The pick-week estimate beside each week-later result: the pick's own replay, frozen when it was picked
+        (final check 2026-11-19: the track record's column was always n/a). A pick never changes, so its large JSON
+        is read once per process, never on each dashboard refresh (audit 2026-11-13, C1/M2)."""
+        missing = [sid for sid in ids if sid not in self._pick_week]
+        if not missing:
+            return
+        found = dict(s.execute(select(m.Selection.id, m.Selection.detail["simulation"]["net"].as_float())
+                               .where(m.Selection.id.in_(missing))).all())
+        for sid in missing:
+            net = found.get(sid)
+            self._pick_week[sid] = None if net is None else {"net": net}
 
     def _legacy_track_record(self, limit: int) -> list[dict]:
         """Until the one-time migration has finished, assessments are read where they used to be (inside each saved
@@ -642,9 +658,11 @@ class Repository:
             for r in rows:
                 score = dict(r.detail["forward_score"])
                 score_kind = score.pop("kind", None)
+                net = (r.detail.get("simulation") or {}).get("net")
                 out.append({**score, "id": r.id, "picked_at": _iso_utc(r.run_at), "kind": r.kind,
                             "score_kind": score_kind, "asset": r.asset, "long": r.long_venue,
-                            "short": r.short_venue, "score_apr": float(r.score_apr)})
+                            "short": r.short_venue, "score_apr": float(r.score_apr),
+                            "predicted": None if net is None else {"net": float(net)}})
         return out
 
     def migrate_selections_step(self, max_rows: int = 10) -> bool:

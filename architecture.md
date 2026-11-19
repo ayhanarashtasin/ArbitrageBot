@@ -288,8 +288,10 @@ informational estimate already embedded in fill prices; it is **not deducted twi
   remain pending/unhealthy. Closing state, P&L and this pending work are saved in one transaction.
 - Open `money.net` is mark-to-market before future closing costs. Missing recent marks produce an
   unavailable valuation, not a fabricated position-sized loss or a falsely complete portfolio total.
-- `money.net_after_estimated_exit_costs` separately estimates an immediate close using fresh full-position
-  depth and the available fee assumptions. Missing fresh depth/fees returns unavailable. A planned TWAP
+- `money.net_after_estimated_exit_costs` separately estimates an immediate close using the full-position
+  depth of the latest price check and the available fee assumptions. Display values count a check as current
+  for `CURRENT_PRICE_MAX_AGE` (60 s; a hedged trade is re-priced every 15 s); orders keep the 3 s data limit.
+  A venue that missed the latest check, missing depth/fees or stopped checks return unavailable. A planned TWAP
   close can execute differently; this estimate is not realized profit or a guaranteed fill.
 - Paper funding records are **simulated cashflows**, based on observed estimates. A field named
   `actual_payment` in the simulator is not an exchange-confirmed account transaction. Live funding reads
