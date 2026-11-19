@@ -58,6 +58,16 @@ HISTORY_KEEP_DAYS = MAX_HOURLY_DAYS  # 14: the chart's whole hourly window
 KEEP_TOP_PER_ASSET = 15  # candidate pairs kept per coin after a sweep: bounds memory across ~450 coins
 KEEP_TRADABLE_PER_ASSET = 5  # plus the best tradable ones, which may rank lower than the top 15
 MARKET_DISPLAY_LIMIT = 60  # top by 7-day average, independent of the entry ranking metric
+# The only entry checks that stop a MANUAL trade (project.md section 84): without them the result would not be a
+# working hedge of one coin (different underlyings, unequal or unfillable legs, below a venue's minimum) or would be
+# priced from stale books. Every other failed check (profit, funding, spread, volatility, history, Zero Delta
+# agreement, earnings, liquidity limits) is the operator's call: it is reported and saved, never enforced.
+MANUAL_SAFETY_CHECKS = frozenset({
+    "long_tradable", "short_tradable", "long_linear_perpetual", "short_linear_perpetual",
+    "long_child_meets_min_notional", "short_child_meets_min_notional", "long_book_fresh", "short_book_fresh",
+    "legs_track_same_underlying", "long_book_depth_sufficient", "short_book_depth_sufficient",
+    "legs_can_be_sized_equally", "instant_entry_depth",
+})
 MAX_CONSECUTIVE_ERRORS = 5  # this many Zero Delta errors in a row abort the sweep as an outage
 HOURLY_BARS = HISTORY_KEEP_DAYS * 24 + 4  # hourly candles fetched per picked coin for the simulation
 # Zero Delta venues that list stocks and other TradFi contracts: a coin on one of them is checked for earnings
@@ -386,13 +396,14 @@ class Scanner:
     def _require_manual_paper(self) -> None:
         if self.params.run_mode != "paper" or not self.engine.supports_manual_paper:
             raise ManualEntryRejected("Manual entry is available only in paper mode.")
-        if self.stopping or self._zd_alerted:
-            raise ManualEntryRejected("New trades are blocked while discovery is unavailable.")
+        if self.stopping:
+            raise ManualEntryRejected("The bot is shutting down. Nothing was opened.")
 
-    def _market_route_current(self, opportunity_id: str, route: _MarketRoute) -> bool:
-        age = (self.clock.now() - route.provider_time).total_seconds()
-        return (not self.stopping and not self._zd_alerted and self._market_routes.get(opportunity_id) is route
-                and 0 <= age <= self.params.zero_delta_max_age_seconds and self._tradable(route.pair))
+    def _manual_route_current(self, opportunity_id: str, route: _MarketRoute) -> bool:
+        """A manual route only has to be still published and tradable in this mode. Its age and the provider's health
+        are the strategy's concern; the trade itself uses exchange data read immediately before it."""
+        return (not self.stopping and self._market_routes.get(opportunity_id) is route
+                and self._tradable(route.pair))
 
     async def open_route(self, asset: str, long: str, short: str, *, request: dict) -> ActiveTrade:
         """Open exactly the route the operator chose (coin, long venue, short venue) as published in the current
@@ -422,21 +433,17 @@ class Scanner:
             return (self.clock.now() - route.provider_time).total_seconds()
 
         def eligible() -> bool:
-            return self._market_route_current(opportunity_id, route)
+            return self._manual_route_current(opportunity_id, route)
 
         if not eligible():
-            raise ManualEntryRejected("The opportunity is stale or one of its exchanges is no longer available.")
+            raise ManualEntryRejected("One of this route's exchanges is no longer available. Refresh Market.")
         if not self.engine.kill.entries_allowed:
             raise ManualEntryRejected("New entries are paused by the kill switch.")
-        if self.engine.blocked():
-            raise ManualEntryRejected("New trades are blocked. Check the dashboard status.")
+        if blocked := self.engine.blocked():
+            raise ManualEntryRejected(f"New trades are blocked: {blocked}.")
         if any(t.asset == pair.asset for t in self.repo.unfinished_trades()):
             raise ManualEntryRejected(f"There is already an unfinished trade for {pair.asset}.")
-        if reason := self.engine.admission_block(pair.asset):
-            raise ManualEntryRejected("An entry risk limit blocks this trade.", checks=[reason])
-        room, why = self.engine.portfolio_room(pair)
-        if not room:
-            raise ManualEntryRejected("A portfolio limit blocks this trade.", checks=[why])
+        # The operator's own trade: the loss guards and portfolio limits are the automatic strategy's (section 84).
 
         try:
             async with asyncio.timeout(20):
@@ -446,7 +453,7 @@ class Scanner:
         if evidence is None:
             raise ManualEntryRejected("Fresh exchange data is unavailable. No paper orders were sent.")
         if not eligible():
-            raise ManualEntryRejected("The Market snapshot changed or expired during the entry check.")
+            raise ManualEntryRejected("The Market changed during the entry check. Nothing was opened.")
         long, short, vol, block = evidence
         now = self.clock.now()
         try:
@@ -458,16 +465,19 @@ class Scanner:
                                   earnings_block=block, instant_plan=entry.plan)
         decision.metrics["entry_source"] = "manual_paper"
         decision.metrics["manual_source"] = request["source"]
-        if decision.outcome is not Outcome.ENTER:
+        failed = [c.name for c in decision.checks if not c.passed and c.blocking != "info"]
+        unsafe = [name for name in failed if name in MANUAL_SAFETY_CHECKS]
+        if unsafe:
             self._record(pair, decision, None)
-            failed = [c.name for c in decision.checks if not c.passed and c.blocking != "info"]
-            raise ManualEntryRejected("Entry checks did not pass. No paper orders were sent.", checks=failed)
+            raise ManualEntryRejected("Safety checks did not pass. No paper orders were sent.", checks=unsafe)
+        ignored = [name for name in failed if name not in MANUAL_SAFETY_CHECKS]
 
         active = await self.engine.open_manual_paper(pair, {
             "asset_class": route.asset_class, "manual_opportunity_id": opportunity_id, "manual_request": request,
-            "decision": {"outcome": decision.outcome.value, "admitted_as": "manual_paper",
+            "decision": {"outcome": decision.outcome.value, "admitted_as": "manual_paper", "rules_ignored": ignored,
                          "metrics": decision.metrics, "checks": [c.__dict__ for c in decision.checks]},
         }, entry, still_eligible=eligible)
+        active.rules_ignored = tuple(ignored)
         from app.persistence.models import ZeroDeltaObservation
         await self.repo.offload(self.repo.record_many, [
             (ZeroDeltaObservation, dict(trade_id=active.id, venue_name=venue, timestamp=obs.timestamp,

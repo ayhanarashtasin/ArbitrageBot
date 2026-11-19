@@ -1,4 +1,10 @@
-"""Paper-only entry: plan capped paired orders against a single, shared depth budget per leg."""
+"""Paper-only entry: plan capped paired orders against a single, shared depth budget per leg.
+
+A manual trade is the operator's decision (project.md section 84), so the strategy's liquidity limits (maximum
+slippage, depth multiplier) are not applied here. The plan only refuses what cannot be simulated or would not be a
+hedge: one-sided books, sizes below one shared lot or the venues' minimums, more depth than the books show, or an
+unbalanced position.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,7 +14,7 @@ from app.core.trading_config import ResolvedParams
 from app.domain.market import BookLevel, FundingInfo, InstrumentMeta, OrderBook, Side
 from app.execution.delta import compute_delta, is_unsafe
 from app.execution.twap import TwapPlan, make_lot_entry_plan
-from app.strategy.executable import common_lot, depth_notional, equal_quantity, vwap_for_quantity
+from app.strategy.executable import common_lot, equal_quantity, vwap_for_quantity
 
 D = Decimal
 MAX_INSTANT_SLICES = 100  # a dashboard request is a bounded attempt, never a large background job
@@ -71,20 +77,17 @@ def plan_instant_entry(params: ResolvedParams, now: datetime, *, books: tuple[Or
     if is_unsafe(delta, params.max_delta_imbalance_usd, params.max_delta_imbalance_ratio, dust):
         raise ValueError("The full position would exceed the hedge imbalance limit.")
     for book, side in ((lb, Side.BUY), (sb, Side.SELL)):
-        vwap = vwap_for_quantity(book, side, qty)
-        if vwap is None or depth_notional(book, side, 20) < plan.total_notional * params.min_required_book_depth_multiplier:
-            raise ValueError(f"{book.venue} does not have enough depth for the full paper position.")
+        if vwap_for_quantity(book, side, qty) is None:
+            raise ValueError(f"{book.venue} does not show enough depth for the full paper position.")
 
     children = []
     asks, bids = lb.asks, sb.bids
     for size in plan.slice_qty:
         child_asks, asks = _take(asks, size)
         child_bids, bids = _take(bids, size)
-        for meta, levels, best, sign in ((lm, child_asks, lb.best_ask, 1), (sm, child_bids, sb.best_bid, -1)):
+        for meta, levels in ((lm, child_asks), (sm, child_bids)):
             notional = sum((level.price * level.quantity for level in levels), D(0))
             if size < meta.min_qty or (meta.min_notional and min(notional, size * levels[0].price) < meta.min_notional):
                 raise ValueError(f"A paired order is below the minimum on {meta.venue}.")
-            if sign * (notional / size - best) / best * 10_000 > params.max_allowed_slippage_bps:
-                raise ValueError(f"The full paper position would exceed the slippage limit on {meta.venue}.")
         children.append((lb.model_copy(update={"asks": child_asks}), sb.model_copy(update={"bids": child_bids})))
     return InstantPaperEntry(plan, books, metas, funding, tuple(children))

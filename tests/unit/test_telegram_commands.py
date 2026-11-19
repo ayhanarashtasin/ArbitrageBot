@@ -16,7 +16,7 @@ from app.notifications.notifier import Notifier
 from app.notifications.telegram_commands import MENU_TTL_SECONDS, TelegramCommands
 from app.persistence.repository import Repository
 from tests.execution.test_scanner import Rig, calm_closes, wild_closes
-from tests.unit.helpers import T0
+from tests.unit.helpers import T0, book
 from tests.unit.test_runtime import live_kw, runtime
 
 USER_ID = 123456789
@@ -283,13 +283,14 @@ def test_open_explains_upfront_why_nothing_can_be_opened(case, reason, monkeypat
 
 
 @pytest.mark.parametrize(("case", "reason"), [
-    ("volatile", "Market too volatile"),
+    ("stale_book", "Safety checks did not pass. No paper orders were sent.\n• Long venue order book too old"),
     ("gone", "is no longer in the current Market"),
 ])
 def test_a_refused_entry_explains_why(case, reason):
     rig = init_market()
-    if case == "volatile":
-        rig.src["L"].candle_closes = wild_closes()
+    if case == "stale_book":
+        rig.src["L"].book_override = book([(99.99, 100)], [(100.01, 100)], venue="L", age_ms=10_000,
+                                           now=rig.clock.now())
 
     def maybe_gone(fake):
         if case == "gone":
@@ -300,6 +301,24 @@ def test_a_refused_entry_explains_why(case, reason):
     asyncio.run(telegram(rig, fake).run(fake.stop))
     assert fake.replies[-1].startswith(PAPER + "INIT (Long L / Short S) not opened") and reason in fake.replies[-1]
     assert rig.repo.all_trades() == []
+
+
+def test_a_manual_trade_opens_against_the_strategy_rules_and_lists_them():
+    rig = init_market()
+    rig.src["L"].candle_closes = wild_closes()  # the bot itself would wait for calm
+    fake = FakeTelegram([[message(rig.clock, "/open paper INIT")], tap("1)")])
+    asyncio.run(telegram(rig, fake).run(fake.stop))
+    assert fake.replies[-1].startswith(PAPER + "Opened INIT paper trade arb0001.\nLong: L\nShort: S\n"
+                                       "Rules not enforced (manual trade):\n")
+    assert "• Market too volatile right now (waiting for calm)" in fake.replies[-1]
+    assert "Funding is against this trade" not in fake.replies[-1]
+    trade, = rig.repo.all_trades()
+    assert trade.state == "HEDGED_OPEN" and "low_vol_score" in trade.context["decision"]["rules_ignored"]
+    commands = telegram(rig, fake)
+    note = commands._ignored_note(("net_funding_positive_now", "expected_net_edge"))
+    assert note == ("\nRules not enforced (manual trade):\n• Current funding difference is not positive\n"
+                    "• Funding gap too small after fees and slippage\nFunding is against this trade right now. If it "
+                    "stays that way, the normal exit will close it after about 60 minutes.")
 
 
 def test_pause_resume_and_flatten_from_telegram():

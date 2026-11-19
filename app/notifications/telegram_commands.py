@@ -464,10 +464,22 @@ class TelegramCommands:
             await self._reply(client, f"{label}: the entry did not finish. Check /trades before retrying.")
         else:
             if trade.state is TradeState.HEDGED_OPEN:
-                await self._reply(client, f"Opened {coin} {mode} trade {trade.id}.\nLong: {long}\nShort: {short}")
+                await self._reply(client, f"Opened {coin} {mode} trade {trade.id}.\nLong: {long}\nShort: {short}"
+                                  + self._ignored_note(getattr(trade, "rules_ignored", ())))
             else:
                 await self._reply(client, f"{coin} {mode} entry did not complete ({trade.id}). "
                                   f"{trade.gate_wait or 'Check /trades or the dashboard.'}")
+
+    def _ignored_note(self, ignored) -> str:
+        """Manual trades skip the strategy rules; say which ones this trade broke, and what the exits will do."""
+        if not ignored:
+            return ""
+        labels = list(dict.fromkeys(ENTRY_CHECK_MESSAGES.get(c, c.replace("_", " ")) for c in ignored))
+        note = "\nRules not enforced (manual trade):\n" + "\n".join(f"• {label}" for label in labels[:6])
+        if "net_funding_positive_now" in ignored:
+            note += ("\nFunding is against this trade right now. If it stays that way, the normal exit will close it "
+                     f"after about {self._scanner.params.normal_exit_confirm_minutes} minutes.")
+        return note
 
     async def _claim(self, client, update_id: int, sent_at: int) -> bool:
         """Durable at-most-once claim of a state-changing message, then a last freshness check."""

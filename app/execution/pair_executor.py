@@ -166,12 +166,13 @@ class PairExecutor:
             if qty <= 0 or qty < leg.meta.min_qty or (leg.meta.min_notional and qty * price < leg.meta.min_notional):
                 raise SliceTooSmall(f"{leg.role}: {qty} at {price} is below the venue minimum")
 
-    def _check_slippage(self, lb: OrderBook, sb: OrderBook, qty: Decimal) -> None:
+    def _check_slippage(self, lb: OrderBook, sb: OrderBook, qty: Decimal, *, enforce_limit: bool = True) -> None:
         """MAX_ALLOWED_SLIPPAGE_BPS on the very books this slice is sent against, for BOTH legs before either order.
 
         Audit 2026-11-13 (M8): live entries are MARKET orders, and the limit was only checked on books read earlier in
         the cycle. Checking both legs here means a refusal never leaves one leg filled and the other not. Exits and
-        repairs are never held back by this (a position must always be closable).
+        repairs are never held back by this (a position must always be closable). A manual trade (the operator's
+        decision, project.md section 84) skips only the bps limit: both books must still be able to absorb the slice.
         """
         limit = self.params.max_allowed_slippage_bps
         for role, book, side in (("long", lb, Side.BUY), ("short", sb, Side.SELL)):
@@ -180,7 +181,7 @@ class PairExecutor:
             if vwap is None or not best:
                 raise SliceRefused(f"{role}: the {book.venue} book cannot absorb {qty} right now")
             slip = ((vwap - best) if side is Side.BUY else (best - vwap)) / best * D(10_000)
-            if slip > limit:
+            if enforce_limit and slip > limit:
                 raise SliceRefused(f"{role}: expected slippage {slip:.1f} bps on {book.venue} exceeds {limit} bps")
 
     @property
@@ -290,11 +291,13 @@ class PairExecutor:
 
     # ---- slices --------------------------------------------------------------------------------
     async def entry_slice(self, index: int, notional: Decimal, attempt: int = 1,
-                          quantity: Decimal | None = None, *, exact_quantity: bool = False) -> SliceResult:
+                          quantity: Decimal | None = None, *, exact_quantity: bool = False,
+                          enforce_slippage: bool = True) -> SliceResult:
         """Open one hedge slice: buy the long leg and sell the short leg at the same time, the SAME quantity on each.
 
         `quantity` is the planned slice size (whole common lots). It is cut back if prices rose above the child cap,
         except for an exact paper quote: in that case refuse both legs instead of shrinking the pair.
+        `enforce_slippage=False` (manual trades only) skips the bps limit, never the depth check.
         """
         lb, sb = await self.books()
         lp, sp = self._price(lb, Side.BUY), self._price(sb, Side.SELL)
@@ -315,7 +318,7 @@ class PairExecutor:
                 cap = min(cap, round_down(min(lv.filled_quantity, sv.filled_quantity), self.lot))
             qty = equal_quantity(notional, lp, sp, self.lot) if quantity is None else min(quantity, cap)
         self._check_min(qty, {"long": lp, "short": sp})
-        self._check_slippage(lb, sb, qty)
+        self._check_slippage(lb, sb, qty, enforce_limit=enforce_slippage)
         lq = sq = qty
         return await self._pair(
             index, "entry",

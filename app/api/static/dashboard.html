@@ -351,7 +351,7 @@ details[open]>summary::before{transform:rotate(45deg)}
         <div id="mk-entry-result" role="status"></div>
         <div id="mk-table"></div>
         <p class="note">"Tradable" means both exchanges are supported and enabled for this mode. It does not mean the route has passed entry checks. See <a class="link" href="#/plan">The plan</a> for the bot's ranking and current checks.</p>
-        <p class="note"><b>Open Trade</b> checks the pair now and tries to fill both sides immediately in paper mode. It requires an operator token and cannot send live orders.</p>
+        <p class="note"><b>Open Trade</b> is a manual paper trade: it fills both sides immediately and skips the bot's strategy rules and limits (profit, funding, volatility, slippage, trade count). Only safety checks can stop it: fresh prices, the same coin on both exchanges, enough depth and the exchanges' minimum sizes. It requires an operator token and cannot send live orders.</p>
       </section>
 
       <section class="view" data-view="decisions" aria-labelledby="h-decisions" hidden>
@@ -372,7 +372,7 @@ details[open]>summary::before{transform:rotate(45deg)}
 <dialog id="mk-entry-dialog" class="entry-dialog" aria-labelledby="mk-entry-title" aria-describedby="mk-entry-note">
   <h2 id="mk-entry-title">Open a paper trade</h2>
   <dl id="mk-entry-review" class="kv mt"></dl>
-  <p id="mk-entry-note" class="note">Both legs will be simulated right away if the entry checks pass. No real orders will be placed.</p>
+  <p id="mk-entry-note" class="note">Both legs will be simulated right away. Manual trades skip the strategy rules; only safety checks can stop this one. No real orders will be placed.</p>
   <form id="mk-entry-form">
     <label for="mk-entry-token">Operator token <input id="mk-entry-token" type="password" autocomplete="off" required autofocus></label>
     <p id="mk-entry-status" class="muted" role="status"></p>
@@ -795,7 +795,7 @@ function entryReason(d) {
   let reason = "The original entry checks were not saved, so the exact admission reason is unavailable.";
   if (checks.length) {
     if (d.shadow) reason = "Opened as a shadow research trial to observe this pair with simulated money. " + (waived.length ? `The normal requirement for ${waived.map(label).join(", ").toLowerCase()} was not met and was treated as a research-only override. ` : "Shadow mode can bypass the normal net-edge and portfolio gates. ") + (blocked.length ? "Some saved checks did not pass; see the full list below." : "Every other recorded entry check passed.");
-    else if (d.manual) reason = `An operator requested immediate paper entry from ${m.manual_source === "telegram" ? "Telegram" : "Market"}. The checks below passed before the attempt.`;
+    else if (d.manual) reason = `An operator opened this trade by hand from ${m.manual_source === "telegram" ? "Telegram" : "Market"}. Manual trades skip the strategy rules: a check below that did not pass was not enforced. Only safety checks can stop a manual trade.`;
     else reason = blocked.length || waived.length ? "Opened as a profit-gated trade; see the full list of recorded checks below." : "Opened as a profit-gated trade because every recorded entry check passed.";
   }
   const kv = (l, v) => `<dt>${l}</dt><dd>${v}</dd>`, netRate = m.net_funding_per_hour == null ? null : Number(m.net_funding_per_hour);

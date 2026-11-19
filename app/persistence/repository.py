@@ -745,11 +745,12 @@ class Repository:
         with self.session() as s:
             rows = s.execute(
                 select(m.Trade.id, m.Trade.asset, m.Trade.run_mode, m.Trade.state, m.Trade.closed_at,
-                       m.Trade.context["shadow"].as_boolean(), m.Trade.pnl["total_realized_pnl"].as_string())
+                       m.Trade.context["shadow"].as_boolean(), m.Trade.context["manual"].as_boolean(),
+                       m.Trade.pnl["total_realized_pnl"].as_string())
                 .where(m.Trade.state == "CLOSED", m.Trade.run_mode == run_mode)).all()
         return [{"id": tid, "asset": asset, "run_mode": mode, "state": state, "closed_at": closed,
-                 "shadow": bool(shadow), "total_realized_pnl": total}
-                for tid, asset, mode, state, closed, shadow, total in rows]
+                 "shadow": bool(shadow), "manual": bool(manual), "total_realized_pnl": total}
+                for tid, asset, mode, state, closed, shadow, manual, total in rows]
 
     def all_funding_payments(self) -> list[m.FundingPayment]:
         with self.session() as s:

@@ -2,6 +2,7 @@
 
 import asyncio
 from decimal import Decimal as D
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -106,17 +107,12 @@ def test_post_requires_operator_token_and_never_uses_a_live_broker(monkeypatch):
     assert rig.repo.all_trades() == []
 
 
-@pytest.mark.parametrize("case", ["paused", "stale_snapshot", "replaced_snapshot", "provider_outage", "stale_book",
-                                  "volatility", "aggregate_depth", "profitability", "portfolio"])
+@pytest.mark.parametrize("case", ["paused", "replaced_snapshot", "provider_outage", "stale_book", "other_underlying",
+                                  "unfillable", "blocked"])
 def test_manual_entry_refuses_unsafe_stale_or_unavailable_routes(case):
-    kw = {"params_kw": {"max_total_gross_notional_usd": 500}} if case == "portfolio" else {}
-    if case == "profitability":
-        kw = {"params_kw": {"min_expected_net_edge_bps": 5000}}
-    rig, c, _, row = market_rig(**kw)
+    rig, c, _, row = market_rig()
     if case == "paused":
         rig.kill.pause("operator", "test")
-    elif case == "stale_snapshot":
-        rig.clock.advance(seconds=rig.params.zero_delta_max_age_seconds + 1)
     elif case == "replaced_snapshot":
         rig.src["L"].candle_closes = wild_closes()
         rig.scan()
@@ -127,14 +123,76 @@ def test_manual_entry_refuses_unsafe_stale_or_unavailable_routes(case):
     elif case == "stale_book":
         rig.src["L"].book_override = book([(99.99, 100)], [(100.01, 100)], venue="L",
                                            age_ms=10_000, now=rig.clock.now())
-    elif case == "volatility":
-        rig.src["L"].candle_closes = wild_closes()
-    elif case == "aggregate_depth":
-        # A $100 child has enough visible depth under the normal rule; the full batch does not.
-        rig.src["S"].book_override = book([(99.99, 6)], [(100.01, 100)], venue="S", now=rig.clock.now())
+    elif case == "other_underlying":  # a ticker shared by two assets: 20 % apart is not a hedge
+        rig.src["S"].book_override = book([(119.99, 100)], [(120.01, 100)], venue="S", now=rig.clock.now())
+    elif case == "unfillable":  # the visible bids cannot take the whole short leg
+        rig.src["S"].book_override = book([(99.99, 2)], [(100.01, 100)], venue="S", now=rig.clock.now())
+    else:
+        rig.repo.set_kv("block_new_trades", {"reason": "trade arb0009 needs manual intervention"})
     res = c.post(PATH, json={"opportunity_id": row["entry_id"]}, headers=AUTH)
     assert res.status_code == 409, res.json()
     assert not rig.repo.all_trades()
+
+
+@pytest.mark.parametrize(("case", "ignored"), [
+    ("stale_snapshot", {"zero_delta_data_fresh"}),
+    ("volatility", {"low_vol_score"}),
+    ("profitability", {"expected_net_edge"}),
+    ("aggregate_depth", set()),  # 5x depth multiplier and slippage limits are the strategy's, not a manual trade's
+    ("portfolio", set()),
+    ("loss_guard", set()),
+])
+def test_manual_entry_skips_the_strategy_rules_and_limits_and_says_which(case, ignored):
+    kw = {}
+    if case == "portfolio":
+        kw = {"params_kw": {"max_total_gross_notional_usd": 500, "max_concurrent_trades": 1}}
+    elif case == "profitability":
+        kw = {"params_kw": {"min_expected_net_edge_bps": 5000}}
+    elif case == "loss_guard":
+        kw = {"params_kw": {"max_consecutive_losses": 1}}
+    rig, c, _, row = market_rig(**kw)
+    if case == "stale_snapshot":
+        rig.clock.advance(seconds=rig.params.zero_delta_max_age_seconds + 1)
+    elif case == "volatility":
+        rig.src["L"].candle_closes = wild_closes()
+    elif case == "aggregate_depth":
+        # A $100 child has enough visible depth under the normal rule; the full batch does not meet the 5x multiplier.
+        rig.src["S"].book_override = book([(99.99, 6)], [(100.01, 100)], venue="S", now=rig.clock.now())
+    elif case == "loss_guard":
+        rig.repo.create_trade(id="arb0099", asset="ETH", run_mode="paper", long_venue="L", short_venue="S",
+                              long_symbol="ETHUSDT", short_symbol="ETHUSDT", state="CLOSED", opened_at=rig.clock.now(),
+                              closed_at=rig.clock.now(), target_notional_per_leg=500, leverage=4,
+                              pnl={"total_realized_pnl": "-3"}, context={})
+        assert rig.engine.admission_block("BTC") == "consecutive_loss_limit"
+    res = c.post(PATH, json={"opportunity_id": row["entry_id"]}, headers=AUTH)
+    assert res.status_code == 201, res.json()
+    trade = rig.repo.get_trade(res.json()["trade_id"])
+    assert trade.state == "HEDGED_OPEN" and trade.context["manual"] and trade.context["manual_mode"] == "paper"
+    assert ignored <= set(trade.context["decision"]["rules_ignored"])
+    assert rig.engine.active[trade.id].rules_ignored == tuple(trade.context["decision"]["rules_ignored"])
+
+
+def test_manual_trades_leave_the_bots_trade_slots_and_loss_guards_alone():
+    rig = Rig(params_kw={"max_concurrent_trades": 1, "max_total_gross_notional_usd": 2500,
+                         "max_consecutive_losses": 1})
+    pair = SimpleNamespace(asset="BTC", long_leg=SimpleNamespace(venue_name="L"),
+                           short_leg=SimpleNamespace(venue_name="S"))
+
+    def trade(tid, asset, state, *, manual, pnl=None):
+        rig.repo.create_trade(id=tid, asset=asset, run_mode="paper", long_venue="L", short_venue="S",
+                              long_symbol=asset, short_symbol=asset, state=state, opened_at=rig.clock.now(),
+                              closed_at=rig.clock.now() if state == "CLOSED" else None, target_notional_per_leg=500,
+                              leverage=4, pnl=None if pnl is None else {"total_realized_pnl": pnl},
+                              context={"manual": True} if manual else {})
+
+    trade("arb0001", "ETH", "HEDGED_OPEN", manual=True)
+    trade("arb0002", "SOL", "CLOSED", manual=True, pnl="-25")
+    assert rig.engine.portfolio_room(pair) == (True, "")  # the operator's trade takes none of the bot's slots
+    assert rig.engine.admission_block("BTC") is None  # and its loss is not the strategy's loss
+    trade("arb0003", "XRP", "HEDGED_OPEN", manual=True)
+    assert rig.engine.portfolio_room(pair) == (False, "max_total_gross_notional_usd")  # but its money counts
+    trade("arb0004", "ADA", "CLOSED", manual=False, pnl="-1")
+    assert rig.engine.admission_block("BTC") == "consecutive_loss_limit"
 
 
 def test_partial_fill_is_not_reported_as_open_and_does_not_queue_new_entries(monkeypatch):

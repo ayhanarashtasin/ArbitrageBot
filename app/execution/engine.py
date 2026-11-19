@@ -120,7 +120,9 @@ class ActiveTrade:
     median_net_funding_per_hour_7d: Decimal | None = None
     pair: PairAnalytics | None = None
     shadow: bool = False
-    manual: bool = False
+    manual: bool = False  # the operator opened it (Market or Telegram); strategy rules were not enforced
+    manual_live: bool = False  # a manual LIVE trade: its entry is run by the risk loop, not by the request
+    rules_ignored: tuple[str, ...] = ()  # entry checks that failed and were not enforced for this manual trade
     forecast_exit_start: datetime | None = None
     fee_fractions: dict[str, Decimal] = field(default_factory=dict)
     last_books: dict[str, OrderBook] = field(default_factory=dict)
@@ -214,11 +216,12 @@ class TradeEngine:
             reset_at = as_utc(datetime.fromisoformat(reset["at"])) if reset.get("at") else None
             # Only what the guards read (outcome columns of closed trades), not every trade's ~14 KB context: this
             # runs before each due entry slice and each new trade.
+            # The operator's manual trades are not the strategy's results: they never trip its loss guards.
             closed = [SimpleNamespace(id=o["id"], asset=o["asset"], run_mode=o["run_mode"], state=o["state"],
                                       closed_at=o["closed_at"], context={"shadow": o["shadow"]},
                                       pnl=None if o["total_realized_pnl"] is None
                                       else {"total_realized_pnl": o["total_realized_pnl"]})
-                      for o in self.repo.closed_trade_outcomes(self.params.run_mode)]
+                      for o in self.repo.closed_trade_outcomes(self.params.run_mode) if not o["manual"]]
             return entry_block_reason(closed, params=self.params, now=self.clock.now(),
                                       asset=asset, shadow=shadow, reset_at=reset_at)
         except (*DB_OUTAGE_ERRORS, ValueError, TypeError):
@@ -226,12 +229,14 @@ class TradeEngine:
             return "entry_loss_evidence_unavailable"
 
     def portfolio_room(self, pair: PairAnalytics, *, unfinished: list[Trade] | None = None) -> tuple[bool, str]:
-        """Section 51 limits. Notional per venue counts one leg; per asset and total count both legs."""
+        """Section 51 limits for the bot's own trades. Notional per venue counts one leg; per asset and total count
+        both legs. The operator's manual trades do not take the bot's trade slots (the bot keeps trading beside them)
+        but their money counts, so the bot never adds its own exposure beyond the notional limits."""
         p = self.params
         target = p.target_notional_per_leg_usd
         trades = self.repo.unfinished_trades() if unfinished is None else unfinished
         exposed = [t for t in trades if not (t.context or {}).get("shadow")]
-        if len(exposed) >= p.max_concurrent_trades:
+        if sum(not (t.context or {}).get("manual") for t in exposed) >= p.max_concurrent_trades:
             return False, "max_concurrent_trades"
         gross = sum((t.target_notional_per_leg * 2 for t in exposed), D(0)) + target * 2
         if gross > p.max_total_gross_notional_usd:
@@ -276,6 +281,9 @@ class TradeEngine:
     async def _open_trade(self, pair: PairAnalytics, decision_context: dict[str, Any], *, shadow: bool,
                           still_eligible: Callable[[], bool] | None,
                           instant: InstantPaperEntry | None = None) -> ActiveTrade:
+        # A manual trade is the operator's decision (project.md section 84): the kill switch, the one-trade-per-coin
+        # rule and every safety check still apply, but not the strategy's loss guards or portfolio limits.
+        manual = instant is not None
         self._require_entries_allowed(still_eligible)
         if shadow and self.params.run_mode != "paper":
             raise RuntimeError("shadow trades are paper-only")
@@ -283,11 +291,11 @@ class TradeEngine:
         existing = next((trade for trade in unfinished if trade.asset == pair.asset), None)
         if existing is not None:
             raise RuntimeError(f"{pair.asset} already has an unfinished trade {existing.id}")
-        if (reason := self.admission_block(pair.asset, shadow=shadow)):
+        if not manual and (reason := self.admission_block(pair.asset, shadow=shadow)):
             raise RuntimeError(f"entry guard: {reason}")
         if shadow and sum(bool((t.context or {}).get("shadow")) for t in unfinished) >= self.params.selection_count:
             raise RuntimeError("shadow trial capacity reached; waiting for an existing trial to close")
-        if not shadow:
+        if not shadow and not manual:
             ok, why = self.portfolio_room(pair, unfinished=unfinished)
             if not ok:
                 raise RuntimeError(f"portfolio limit: {why}")
@@ -325,13 +333,14 @@ class TradeEngine:
 
         # Sizing and account reads can take time. Respect new entry blocks before recording or starting the trade.
         self._require_entries_allowed(still_eligible)
-        if (reason := self.admission_block(pair.asset, shadow=shadow)):
+        if not manual and (reason := self.admission_block(pair.asset, shadow=shadow)):
             raise RuntimeError(f"entry guard: {reason}")
         if instant is not None and not self._instant_books_fresh(instant):
             raise RuntimeError("The exchange quotes expired before entry. Try again for fresh quotes.")
         plan_context = {"slices": plan.slices, "child": plan.child_notional, "interval_s": plan.interval.total_seconds(),
                         "slice_qty": [str(q) for q in plan.slice_qty or ()]}
-        instant_context = {"manual": True, "entry_plan": plan_context} if instant is not None else {}
+        instant_context = ({"manual": True, "manual_mode": p.run_mode, "entry_plan": plan_context}
+                           if instant is not None else {})
         self.repo.create_trade(
             id=trade_id, asset=pair.asset, run_mode=p.run_mode, long_venue=pair.long_leg.venue_name,
             short_venue=pair.short_leg.venue_name, long_symbol=long_leg.meta.symbol,
@@ -391,7 +400,8 @@ class TradeEngine:
                 long, short = active.legs
                 with long.venue.use_entry_quote(long.meta, lb), short.venue.use_entry_quote(short.meta, sb):
                     result = await active.executor.entry_slice(idx, entry.plan.child_notional,
-                                                               quantity=entry.plan.qty_for(idx), exact_quantity=True)
+                                                               quantity=entry.plan.qty_for(idx), exact_quantity=True,
+                                                               enforce_slippage=False)
                 active.entry_done += 1
                 self._record_slice(active, "entry", result, entry.plan.child_notional)
                 await self._sync_orders(active, positions=False)
