@@ -394,14 +394,15 @@ class Scanner:
         return (not self.stopping and not self._zd_alerted and self._market_routes.get(opportunity_id) is route
                 and 0 <= age <= self.params.zero_delta_max_age_seconds and self._tradable(route.pair))
 
-    async def open_coin_paper(self, asset: str, *, user_id: int, update_id: int) -> ActiveTrade:
-        """Resolve a Telegram symbol to the highest-ranked fresh, supported route already published in Market."""
+    async def open_route(self, asset: str, long: str, short: str, *, request: dict) -> ActiveTrade:
+        """Open exactly the route the operator chose (coin, long venue, short venue) as published in the current
+        Market. The Market is republished every sweep, so the route is found again by its venues, never by rank."""
         self._require_manual_paper()
-        for opportunity_id, route in self._market_routes.items():  # publication order is the Market ranking
-            if route.pair.asset == asset and self._market_route_current(opportunity_id, route):
-                return await self.open_market_paper(opportunity_id, request={
-                    "source": "telegram", "user_id": user_id, "update_id": update_id})
-        raise ManualEntryRejected(f"No fresh tradable Market pair for {asset}. No trade was queued.")
+        for opportunity_id, route in self._market_routes.items():
+            pair = route.pair
+            if (pair.asset, pair.long_leg.venue_name, pair.short_leg.venue_name) == (asset, long, short):
+                return await self.open_market_paper(opportunity_id, request=request)
+        raise ManualEntryRejected(f"Long {long} / Short {short} is no longer in the current Market. Nothing was opened.")
 
     async def open_market_paper(self, opportunity_id: str, *, request: dict | None = None) -> ActiveTrade:
         """Revalidate the exact published pair and attempt it now, independently of the auto-entry queue."""
