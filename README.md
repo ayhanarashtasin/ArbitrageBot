@@ -279,7 +279,8 @@ opportunity with fresh venue data, including the usual profitability, volatility
 checks pass, it simulates both legs immediately in a batch of paired orders, using each side's visible depth only
 once. The $100 per-child cap still applies; there is no six-hour wait or delayed retry for manual entry. The usual
 automatic entry schedule is unchanged. Unfinished trades on that coin, a pause, or insufficient/stale data can block
-the request. For an incomplete batch the bot reconciles and unwinds any simulated fills instead of adding exposure
+the request. The quotes' age is checked once, before the trade is recorded; the batch then fills from those quotes
+even if saving its orders takes several seconds. For an incomplete batch the bot reconciles and unwinds any simulated fills instead of adding exposure
 later. Trades are marked **Manual** and use the normal risk and exit engine. This cannot place live orders.
 The BotHub embed remains monitor-only; use the direct dashboard through a trusted TLS connection or SSH tunnel.
 

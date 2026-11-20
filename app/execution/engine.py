@@ -416,7 +416,11 @@ class TradeEngine:
 
     async def _run_instant_entry(self, active: ActiveTrade, entry: InstantPaperEntry,
                                  still_eligible: Callable[[], bool]) -> None:
-        """Consume each pre-allocated quote once. No scheduled entry or delayed top-ups on failure/recovery."""
+        """Consume each pre-allocated quote once. No scheduled entry or delayed top-ups on failure/recovery.
+
+        The quotes' age was checked once, just before the trade was recorded. Every child is cut from that one snapshot,
+        so it is not checked again between children: that cannot change a price, it only stopped the batch whenever
+        saving the orders was slow (INIT arb0100 after 6/10 and arb0102 after 2/10 children, 2026-11-19/20)."""
         reason = None
         for leg, book, funding in zip(active.legs, entry.books, entry.funding, strict=True):
             leg.venue.set_mark(leg.meta.symbol, book_mid(book))
@@ -426,9 +430,6 @@ class TradeEngine:
             for idx, (lb, sb) in enumerate(entry.child_books):
                 if not self.kill.entries_allowed or not still_eligible():
                     reason = "Manual entry was blocked before all orders could be simulated."
-                    break
-                if not self._instant_books_fresh(entry):
-                    reason = "The exchange quotes expired during the manual entry."
                     break
                 long, short = active.legs
                 with long.venue.use_entry_quote(long.meta, lb), short.venue.use_entry_quote(short.meta, sb):

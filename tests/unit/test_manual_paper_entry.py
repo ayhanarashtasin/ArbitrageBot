@@ -222,6 +222,48 @@ def test_partial_fill_is_not_reported_as_open_and_does_not_queue_new_entries(mon
     assert sum(not o["reduce_only"] for o in trade["orders"]) == 1
 
 
+def test_a_slow_server_still_fills_the_whole_paper_batch_from_its_one_checked_snapshot(monkeypatch):
+    """Every child is cut from the one snapshot checked before the trade is recorded. On the busy VPS, saving each paired
+    order took 0.2-1 s, and a re-check of that snapshot before every child stopped INIT after 6/10 (arb0100) and 2/10
+    (arb0102) children, then unwound them (2026-11-19/20)."""
+    rig, c, _, row = market_rig()
+    record = rig.engine._record_slice
+
+    def slow_record(*args, **kwargs):
+        rig.clock.advance(seconds=1)  # each saved child costs a second: the batch outlasts the 3 s quote limit
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(rig.engine, "_record_slice", slow_record)
+    result = c.post(PATH, json={"opportunity_id": row["entry_id"]}, headers=AUTH)
+    assert result.status_code == 201, result.json()
+    trade = c.get("/api/trades/arb0001").json()
+    progress = trade["entry_progress"]
+    assert trade["state"] == "HEDGED_OPEN" and progress["filled"] == progress["planned"]
+    assert progress["planned"] * 1000 > rig.params.max_market_data_age_ms
+    assert "manual_entry_failure" not in rig.repo.get_trade("arb0001").context
+    # The normal checks read new books afterwards: the entry's old snapshot is never judged as current market data.
+    for _ in range(3):
+        rig.clock.advance(seconds=15)
+        asyncio.run(rig.engine.run_once())
+    assert rig.repo.get_trade("arb0001").state == "HEDGED_OPEN"
+    assert c.get("/api/trades/arb0001").json()["money"]["status"] == "live"
+
+
+def test_quotes_too_old_before_the_trade_is_recorded_open_nothing(monkeypatch):
+    """The one quote check: when admission itself is slow, nothing is recorded, sent or unwound."""
+    rig, c, _, row = market_rig()
+    equity = PaperVenue.get_account_equity
+
+    async def slow_equity(self):
+        rig.clock.advance(seconds=2)  # two legs: 4 s of account reads between the quote and the first order
+        return await equity(self)
+
+    monkeypatch.setattr(PaperVenue, "get_account_equity", slow_equity)
+    result = c.post(PATH, json={"opportunity_id": row["entry_id"]}, headers=AUTH)
+    assert result.status_code >= 400 and "Try again for fresh quotes" in str(result.json())
+    assert rig.repo.all_trades() == []
+
+
 def test_concurrent_requests_dont_open_twice(monkeypatch):
     rig, _, rt, row = market_rig()
     original = rig.scanner._verification_data

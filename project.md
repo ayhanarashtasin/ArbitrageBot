@@ -2806,6 +2806,9 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   (`decision.rules_ignored`) and shown to the operator.
 - Paper: simulate both equal-base legs immediately as a batch of capped paired children, consuming the quoted depth
   only once. Do not queue unfinished manual paper orders on failure or after restart; reconcile and unwind them.
+  The quotes' age is checked once, just before the trade is recorded; every child is cut from that snapshot, so the
+  batch fills from it even when saving the orders is slow (2026-11-20: a re-check before every child stopped INIT
+  after 6/10 children in arb0100 and 2/10 in arb0102 on the busy server, and both were unwound).
 - Live: the normal paired entry in $100 slices, every slice due now and sent by the risk loop (a step every 2 s). An
   entry that cannot finish within 5 minutes ends early and keeps what it holds, hedged. A restart continues it within
   those 5 minutes; a manual live trade is never unwound just for being incomplete.
