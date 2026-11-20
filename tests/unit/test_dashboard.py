@@ -410,6 +410,35 @@ def test_dashboard_does_not_invent_returns_or_mix_live_and_paper_headlines():
     assert perf["strategy_summary"]["net_pnl_total"] == 5 and perf["strategy_summary"]["return_on_notional_pct"] is None
 
 
+def test_overview_total_is_this_modes_trades_and_the_three_kinds_add_up_to_it():
+    """The Overview leads with every trade of the current mode, labelled as such, and splits it into normal
+    (profit-gated), manual and test (shadow research) trades. The page relies on those three adding up to the total
+    and on the total never adding paper and live money together."""
+    rig = Rig()
+    now = rig.clock.now()
+    for trade_id, mode, context, net, funding, price, fees in (
+            ("normal", "paper", {}, "5", "6", "0", "1"), ("test", "paper", {"shadow": True}, "-3", "1", "-2", "2"),
+            ("manual", "paper", {"manual": True}, "-2.5", "0.5", "-1", "2"), ("live-one", "live", {}, "10", "11", "0", "1")):
+        rig.repo.create_trade(id=trade_id, asset="BTC", run_mode=mode, long_venue="L", short_venue="S",
+                              long_symbol="BTCUSDT", short_symbol="BTCUSDT", state="CLOSED", context=context,
+                              opened_at=now - timedelta(hours=2), closed_at=now, target_notional_per_leg=D(500),
+                              leverage=D(4), pnl={"total_realized_pnl": net, "funding_pnl": funding,
+                                                  "hedge_trading_pnl": price, "fees": fees, "slippage_estimate": "0"})
+    c, _ = make(rig)
+    perf = c.get("/api/performance").json()
+    total, kinds = perf["mode_summary"], [perf[k] for k in ("strategy_summary", "manual_summary", "research_summary")]
+    assert perf["mode"] == "paper" and total["net_pnl_total"] == pytest.approx(-0.5)  # the live trade stays out
+    for key in ("net_pnl_total", "funding_total", "fees_total", "price_pnl_total", "closed_trades", "wins", "losses"):
+        assert sum(k[key] for k in kinds) == pytest.approx(total[key]), key
+    assert total["funding_total"] + total["price_pnl_total"] - total["fees_total"] == pytest.approx(total["net_pnl_total"])
+    html = c.get("/dashboard").text
+    for text in ("Overall result", "trades together", "Where the money went", "By kind of trade", "Normal trades",
+                 "Your manual trades", "Test trades", "The chart below shows these"):
+        assert text in html, text
+    assert "p.mode_summary || (p.included_modes ? null : combined)" in html  # one mode only, never paper + live
+    assert "p.groups" not in html  # performance.groups spans every mode
+
+
 def test_trade_details_use_recorded_fills_funding_roles_and_report_missing_values():
     rig = Rig()
     rig.scan()

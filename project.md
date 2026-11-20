@@ -2723,7 +2723,8 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   original forecast deadline after waits/restarts. Market-safety gates still apply to shadow research; its explicit
   profitability override remains paper-only. Legacy missing evidence blocks additional profit-gated exposure, not risk management.
 - Keep shadow research separate from the primary strategy headline and curve. Preserve explicitly labelled combined
-  API history. Count negative P&L as a loss; distinguish breakeven and no-fill records. Show incomplete valuations and
+  API history. An explicitly labelled total of the current mode's trades may lead the Overview when it is split by kind
+  (normal, manual, shadow research) and the strategy row and curve stay profit-gated only. Count negative P&L as a loss; distinguish breakeven and no-fill records. Show incomplete valuations and
   optional immediate-close cost estimates honestly; never retroactively alter saved realized P&L.
 - Provide user-configured UTC daily realized-net-loss, consecutive-loss and same-asset loss-cooldown entry guards.
   No dollar budget, loss count or cooldown is invented in paper mode. Live startup requires explicit choices.

@@ -414,8 +414,10 @@ profit-gated exposure until suitable evidence is available; existing positions r
 confirmation timer also survives restarts. Hourly research replays now stop decayed partial entries rather than
 waiting for full entry; they remain approximate, not book/settlement-level backtests.
 
-The Overview P&L and profit curve show **automatic profit-gated trades only**. Research and combined results remain visible
-separately. `/api/performance.summary` and `.cumulative` retain the combined scope for existing API consumers;
+The Overview leads with the **overall result for the current mode**: every trade of that mode, labelled as normal,
+manual and test trades together, and never paper and live money added together. It splits that total into funding,
+price moves and fees, and into normal (profit-gated), manual and test (shadow research) trades, which add up to it.
+The normal-trade result keeps its own row, and the profit curve shows **profit-gated trades only**. `/api/performance.summary` and `.cumulative` retain the combined scope for existing API consumers;
 `.strategy_summary`, `.research_summary`, `.manual_summary`, `.strategy_cumulative`, and `.research_cumulative` are explicit scopes.
 Zero-profit records are not losses, and no-fill cancellations do not dilute executed-trade win rates. Incomplete
 open valuations return a null total, not a misleading partial profit. Open trades additionally show an estimated

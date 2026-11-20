@@ -136,18 +136,35 @@ button.chip{cursor:pointer}
 .banner.good .ico{color:var(--pos)} .banner.warn .ico{color:var(--warn)} .banner.bad .ico{color:var(--neg)}
 .banner p{font-size:.95rem;color:var(--text)} .banner small{display:block;margin-top:4px;color:var(--text-muted);font-size:.82rem}
 
-/* KPIs */
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--s4);margin-bottom:var(--s4)}
-.kpi{background:var(--surface);border:1px solid var(--border-soft);border-radius:var(--r-lg);padding:var(--s4) var(--s5)}
-.kpi .l{display:flex;align-items:center;gap:8px;font-size:.8rem;color:var(--text-muted);font-weight:550}
-.kpi .l .ico{color:var(--text-muted)}
-.kpi .v{font:600 1.65rem/1.2 var(--mono);font-variant-numeric:tabular-nums;margin:10px 0 4px;letter-spacing:-.02em}
-.kpi .s{font-size:.8rem;color:var(--text-muted)}
-.kpi.hero{background:linear-gradient(160deg,color-mix(in srgb,var(--accent) 12%,var(--surface)),var(--surface) 70%);border-color:color-mix(in srgb,var(--accent) 30%,var(--border-soft))}
+/* Overview results: one total for the mode, what made it, and which kind of trade made it */
+.pl-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:var(--s4);margin-bottom:var(--s4)}
+.pl-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s2) var(--s3)}
+.pl-head h2{display:flex;align-items:center;gap:8px}
+.pl-head h2 .ico{color:var(--text-muted)}
+.pl-scope{margin-top:4px;font-size:.84rem;color:var(--text-muted)}
+.pl-hero{font:650 3rem/1.05 var(--sans);letter-spacing:-.025em;margin:var(--s4) 0 var(--s2);overflow-wrap:anywhere}
+.pl-say{font-size:.95rem;color:var(--text-2);max-width:64ch}
+.pl-say.small{margin-top:4px;font-size:.84rem;color:var(--text-muted)}
+.pl-sub{margin:var(--s5) 0 0;font-size:.74rem;font-weight:650;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted)}
+.pl-rows{list-style:none;margin:0;padding:0}
+.pl-rows li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px var(--s3);padding:12px 0;border-bottom:1px solid var(--border-soft)}
+.pl-rows li:last-child{border-bottom:0}
+.pl-name{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-weight:600}
+.pl-name .ico{color:var(--text-muted)}
+.pl-amt{font:600 1rem var(--mono);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.pl-d{grid-column:1/-1;font-size:.82rem;line-height:1.45;color:var(--text-muted)}
+.pl-d.lead{color:var(--text-2)}
+.pl-bar{grid-column:1/-1;height:8px;margin-top:6px}
+.pl-bar i{display:block;height:100%;border-radius:0 4px 4px 0;background:var(--neg-fill)}
+.pl-bar i.p{background:var(--pos-fill)}
+.pl-note{display:flex;gap:var(--s2);align-items:flex-start;margin-top:var(--s3);padding:var(--s3);border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border-soft);font-size:.86rem;color:var(--text-2)}
+.pl-note .ico{color:var(--info);margin-top:2px}
+.nw{white-space:nowrap}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;background:var(--surface);border:1px solid var(--border-soft);border-radius:var(--r-lg);margin-bottom:var(--s4)}
-.stat{padding:var(--s3) var(--s5);border-left:1px solid var(--border-soft)}
+.stat{padding:var(--s3) var(--s5);border-left:1px solid var(--border-soft);min-width:0}
 .stat:first-child{border-left:0}
-.stat .l{font-size:.78rem;color:var(--text-muted)} .stat .v{font:600 1rem var(--mono);margin-top:2px}
+.stat .l{font-size:.78rem;color:var(--text-muted)} .stat .v{font:600 1.05rem var(--sans);margin-top:2px}
+.stat .s{font-size:.78rem;color:var(--text-muted);margin-top:2px;overflow-wrap:anywhere}
 
 /* tables */
 .table-wrap{overflow-x:auto;border:1px solid var(--border-soft);border-radius:var(--r);scrollbar-color:var(--border) transparent}
@@ -252,12 +269,13 @@ details[open]>summary::before{transform:rotate(45deg)}
 .chart-cap{display:flex;justify-content:space-between;gap:var(--s3);font-size:.8rem;color:var(--text-muted);margin-bottom:var(--s2)}
 .chart-cap b{font:600 .95rem var(--mono);color:var(--text)}
 
-@media (max-width:1200px){.kpis,.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:nth-child(3){border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--border-soft)}
+@media (max-width:1100px){.pl-grid{grid-template-columns:1fr}}
+@media (max-width:1200px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:nth-child(3){border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--border-soft)}
   .cols-main{grid-template-columns:1fr}.funnel{grid-template-columns:repeat(4,minmax(0,1fr))}.hero-row{grid-template-columns:1fr 1fr}.hero-row>:first-child{grid-column:1/-1}}
 @media (max-width:960px){.shell{display:block}.side{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;align-items:center;gap:var(--s3);padding:var(--s2) var(--s3);overflow-x:auto}
   .brand{padding:0 var(--s2) 0 0}.brand small,.side-foot{display:none}.nav{display:flex;gap:2px}.nav a{white-space:nowrap;min-height:40px}.nav a[aria-current="page"]::before{left:10px;right:10px;top:auto;bottom:0;width:auto;height:2px;border-radius:2px}
   .topbar{position:static}.cols-2,.stepper{grid-template-columns:1fr 1fr}}
-@media (max-width:640px){body{font-size:14.5px}main{padding:var(--s4) var(--s4) var(--s6)}.kpis{gap:var(--s2)}.kpi{padding:var(--s3) var(--s4)}.kpi .v{font-size:1.3rem}
+@media (max-width:640px){body{font-size:14.5px}main{padding:var(--s4) var(--s4) var(--s6)}.stat{padding:var(--s3) var(--s4)}
   .cols-2,.stepper,.hero-row{grid-template-columns:1fr}.funnel{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:var(--s4)}.big{font-size:1.9rem}
   .kv{grid-template-columns:1fr}.kv dd{margin-bottom:6px}.phase-legend{grid-template-columns:1fr}.top-actions{margin-left:0;width:100%;justify-content:space-between}.search{min-width:0;flex:1}
   .brand b{display:none}.hbar{grid-template-columns:minmax(0,1fr) 70px 36px}
@@ -293,7 +311,7 @@ details[open]>summary::before{transform:rotate(45deg)}
       <section class="view" data-view="overview" aria-labelledby="h-overview">
         <div class="view-head"><div><h1 id="h-overview" tabindex="-1">Overview</h1><p>Strategy performance, open trade records, and the bot's current entry routes.</p></div></div>
         <div id="ov-banner"></div>
-        <div class="kpis" id="ov-kpis"></div>
+        <div class="pl-grid" id="ov-kpis"></div>
         <div class="stats" id="ov-stats"></div>
         <div class="grid cols-main">
           <div class="card"><div class="card-head"><h2>Net profit over time</h2><span class="muted" style="font-size:.8rem">profit-gated trades only; research shown separately</span></div><div id="ov-chart"></div></div>
@@ -383,7 +401,7 @@ details[open]>summary::before{transform:rotate(45deg)}
 
 <script>
 "use strict";
-const ICON_PATHS = {"arrow-left":"<path d=\"M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z\"/>","arrows-left-right":"<path d=\"M213.66,181.66l-32,32a8,8,0,0,1-11.32-11.32L188.69,184H48a8,8,0,0,1,0-16H188.69l-18.35-18.34a8,8,0,0,1,11.32-11.32l32,32A8,8,0,0,1,213.66,181.66Zm-139.32-64a8,8,0,0,0,11.32-11.32L67.31,88H208a8,8,0,0,0,0-16H67.31L85.66,53.66A8,8,0,0,0,74.34,42.34l-32,32a8,8,0,0,0,0,11.32Z\"/>","caret-right":"<path d=\"M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z\"/>","chart-bar":"<path d=\"M224,200h-8V40a8,8,0,0,0-8-8H152a8,8,0,0,0-8,8V80H96a8,8,0,0,0-8,8v40H48a8,8,0,0,0-8,8v64H32a8,8,0,0,0,0,16H224a8,8,0,0,0,0-16ZM160,48h40V200H160ZM104,96h40V200H104ZM56,144H88v56H56Z\"/>","chart-line-up":"<path d=\"M232,208a8,8,0,0,1-8,8H32a8,8,0,0,1-8-8V48a8,8,0,0,1,16,0V156.69l50.34-50.35a8,8,0,0,1,11.32,0L128,132.69,180.69,80H160a8,8,0,0,1,0-16h40a8,8,0,0,1,8,8v40a8,8,0,0,1-16,0V91.31l-58.34,58.35a8,8,0,0,1-11.32,0L96,123.31l-56,56V200H224A8,8,0,0,1,232,208Z\"/>","check-circle":"<path d=\"M173.66,98.34a8,8,0,0,1,0,11.32l-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35A8,8,0,0,1,173.66,98.34ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z\"/>","clock":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z\"/>","coins":"<path d=\"M184,89.57V84c0-25.08-37.83-44-88-44S8,58.92,8,84v40c0,20.89,26.25,37.49,64,42.46V172c0,25.08,37.83,44,88,44s88-18.92,88-44V132C248,111.3,222.58,94.68,184,89.57ZM232,132c0,13.22-30.79,28-72,28-3.73,0-7.43-.13-11.08-.37C170.49,151.77,184,139,184,124V105.74C213.87,110.19,232,122.27,232,132ZM72,150.25V126.46A183.74,183.74,0,0,0,96,128a183.74,183.74,0,0,0,24-1.54v23.79A163,163,0,0,1,96,152,163,163,0,0,1,72,150.25Zm96-40.32V124c0,8.39-12.41,17.4-32,22.87V123.5C148.91,120.37,159.84,115.71,168,109.93ZM96,56c41.21,0,72,14.78,72,28s-30.79,28-72,28S24,97.22,24,84,54.79,56,96,56ZM24,124V109.93c8.16,5.78,19.09,10.44,32,13.57v23.37C36.41,141.4,24,132.39,24,124Zm64,48v-4.17c2.63.1,5.29.17,8,.17,3.88,0,7.67-.13,11.39-.35A121.92,121.92,0,0,0,120,171.41v23.46C100.41,189.4,88,180.39,88,172Zm48,26.25V174.4a179.48,179.48,0,0,0,24,1.6,183.74,183.74,0,0,0,24-1.54v23.79a165.45,165.45,0,0,1-48,0Zm64-3.38V171.5c12.91-3.13,23.84-7.79,32-13.57V172C232,180.39,219.59,189.4,200,194.87Z\"/>","funnel":"<path d=\"M230.6,49.53A15.81,15.81,0,0,0,216,40H40A16,16,0,0,0,28.19,66.76l.08.09L96,139.17V216a16,16,0,0,0,24.87,13.32l32-21.34A16,16,0,0,0,160,194.66V139.17l67.74-72.32.08-.09A15.8,15.8,0,0,0,230.6,49.53ZM40,56h0Zm106.18,74.58A8,8,0,0,0,144,136v58.66L112,216V136a8,8,0,0,0-2.16-5.47L40,56H216Z\"/>","gear-six":"<path d=\"M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm109.94-52.79a8,8,0,0,0-3.89-5.4l-29.83-17-.12-33.62a8,8,0,0,0-2.83-6.08,111.91,111.91,0,0,0-36.72-20.67,8,8,0,0,0-6.46.59L128,41.85,97.88,25a8,8,0,0,0-6.47-.6A112.1,112.1,0,0,0,54.73,45.15a8,8,0,0,0-2.83,6.07l-.15,33.65-29.83,17a8,8,0,0,0-3.89,5.4,106.47,106.47,0,0,0,0,41.56,8,8,0,0,0,3.89,5.4l29.83,17,.12,33.62a8,8,0,0,0,2.83,6.08,111.91,111.91,0,0,0,36.72,20.67,8,8,0,0,0,6.46-.59L128,214.15,158.12,231a7.91,7.91,0,0,0,3.9,1,8.09,8.09,0,0,0,2.57-.42,112.1,112.1,0,0,0,36.68-20.73,8,8,0,0,0,2.83-6.07l.15-33.65,29.83-17a8,8,0,0,0,3.89-5.4A106.47,106.47,0,0,0,237.94,107.21Zm-15,34.91-28.57,16.25a8,8,0,0,0-3,3c-.58,1-1.19,2.06-1.81,3.06a7.94,7.94,0,0,0-1.22,4.21l-.15,32.25a95.89,95.89,0,0,1-25.37,14.3L134,199.13a8,8,0,0,0-3.91-1h-.19c-1.21,0-2.43,0-3.64,0a8.08,8.08,0,0,0-4.1,1l-28.84,16.1A96,96,0,0,1,67.88,201l-.11-32.2a8,8,0,0,0-1.22-4.22c-.62-1-1.23-2-1.8-3.06a8.09,8.09,0,0,0-3-3.06l-28.6-16.29a90.49,90.49,0,0,1,0-28.26L61.67,97.63a8,8,0,0,0,3-3c.58-1,1.19-2.06,1.81-3.06a7.94,7.94,0,0,0,1.22-4.21l.15-32.25a95.89,95.89,0,0,1,25.37-14.3L122,56.87a8,8,0,0,0,4.1,1c1.21,0,2.43,0,3.64,0a8.08,8.08,0,0,0,4.1-1l28.84-16.1A96,96,0,0,1,188.12,55l.11,32.2a8,8,0,0,0,1.22,4.22c.62,1,1.23,2,1.8,3.06a8.09,8.09,0,0,0,3,3.06l28.6,16.29A90.49,90.49,0,0,1,222.9,142.12Z\"/>","hourglass":"<path d=\"M200,75.64V40a16,16,0,0,0-16-16H72A16,16,0,0,0,56,40V76a16.07,16.07,0,0,0,6.4,12.8L114.67,128,62.4,167.2A16.07,16.07,0,0,0,56,180v36a16,16,0,0,0,16,16H184a16,16,0,0,0,16-16V180.36a16.09,16.09,0,0,0-6.35-12.77L141.27,128l52.38-39.6A16.05,16.05,0,0,0,200,75.64ZM184,216H72V180l56-42,56,42.35Zm0-140.36L128,118,72,76V40H184Z\"/>","house":"<path d=\"M219.31,108.68l-80-80a16,16,0,0,0-22.62,0l-80,80A15.87,15.87,0,0,0,32,120v96a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V160h32v56a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V120A15.87,15.87,0,0,0,219.31,108.68ZM208,208H160V152a8,8,0,0,0-8-8H104a8,8,0,0,0-8,8v56H48V120l80-80,80,80Z\"/>","info":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z\"/>","lightning":"<path d=\"M215.79,118.17a8,8,0,0,0-5-5.66L153.18,90.9l14.66-73.33a8,8,0,0,0-13.69-7l-112,120a8,8,0,0,0,3,13l57.63,21.61L88.16,238.43a8,8,0,0,0,13.69,7l112-120A8,8,0,0,0,215.79,118.17ZM109.37,214l10.47-52.38a8,8,0,0,0-5-9.06L62,132.71l84.62-90.66L136.16,94.43a8,8,0,0,0,5,9.06l52.8,19.8Z\"/>","list-checks":"<path d=\"M224,128a8,8,0,0,1-8,8H128a8,8,0,0,1,0-16h88A8,8,0,0,1,224,128ZM128,72h88a8,8,0,0,0,0-16H128a8,8,0,0,0,0,16Zm88,112H128a8,8,0,0,0,0,16h88a8,8,0,0,0,0-16ZM82.34,42.34,56,68.69,45.66,58.34A8,8,0,0,0,34.34,69.66l16,16a8,8,0,0,0,11.32,0l32-32A8,8,0,0,0,82.34,42.34Zm0,64L56,132.69,45.66,122.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32,0l32-32a8,8,0,0,0-11.32-11.32Zm0,64L56,196.69,45.66,186.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32,0l32-32a8,8,0,0,0-11.32-11.32Z\"/>","magnifying-glass":"<path d=\"M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z\"/>","moon":"<path d=\"M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.09,103.09,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z\"/>","prohibit":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm88,104a87.56,87.56,0,0,1-20.41,56.28L71.72,60.4A88,88,0,0,1,216,128ZM40,128A87.56,87.56,0,0,1,60.41,71.72L184.28,195.6A88,88,0,0,1,40,128Z\"/>","pulse":"<path d=\"M240,128a8,8,0,0,1-8,8H204.94l-37.78,75.58A8,8,0,0,1,160,216h-.4a8,8,0,0,1-7.08-5.14L95.35,60.76,63.28,131.31A8,8,0,0,1,56,136H24a8,8,0,0,1,0-16H50.85L88.72,36.69a8,8,0,0,1,14.76.46l57.51,151,31.85-63.71A8,8,0,0,1,200,120h32A8,8,0,0,1,240,128Z\"/>","scan":"<path d=\"M224,40V80a8,8,0,0,1-16,0V48H176a8,8,0,0,1,0-16h40A8,8,0,0,1,224,40ZM80,208H48V176a8,8,0,0,0-16,0v40a8,8,0,0,0,8,8H80a8,8,0,0,0,0-16Zm136-40a8,8,0,0,0-8,8v32H176a8,8,0,0,0,0,16h40a8,8,0,0,0,8-8V176A8,8,0,0,0,216,168ZM40,88a8,8,0,0,0,8-8V48H80a8,8,0,0,0,0-16H40a8,8,0,0,0-8,8V80A8,8,0,0,0,40,88ZM80,72h96a8,8,0,0,1,8,8v96a8,8,0,0,1-8,8H80a8,8,0,0,1-8-8V80A8,8,0,0,1,80,72Zm8,96h80V88H88Z\"/>","shield-check":"<path d=\"M208,40H48A16,16,0,0,0,32,56v56c0,52.72,25.52,84.67,46.93,102.19,23.06,18.86,46,25.26,47,25.53a8,8,0,0,0,4.2,0c1-.27,23.91-6.67,47-25.53C198.48,196.67,224,164.72,224,112V56A16,16,0,0,0,208,40Zm0,72c0,37.07-13.66,67.16-40.6,89.42A129.3,129.3,0,0,1,128,223.62a128.25,128.25,0,0,1-38.92-21.81C61.82,179.51,48,149.3,48,112l0-56,160,0ZM82.34,141.66a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32l-56,56a8,8,0,0,1-11.32,0Z\"/>","sun":"<path d=\"M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z\"/>","target":"<path d=\"M221.87,83.16A104.1,104.1,0,1,1,195.67,49l22.67-22.68a8,8,0,0,1,11.32,11.32l-96,96a8,8,0,0,1-11.32-11.32l27.72-27.72a40,40,0,1,0,17.87,31.09,8,8,0,1,1,16-.9,56,56,0,1,1-22.38-41.65L184.3,60.39a87.88,87.88,0,1,0,23.13,29.67,8,8,0,0,1,14.44-6.9Z\"/>","warning-circle":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z\"/>","warning":"<path d=\"M236.8,188.09,149.35,36.22h0a24.76,24.76,0,0,0-42.7,0L19.2,188.09a23.51,23.51,0,0,0,0,23.72A24.35,24.35,0,0,0,40.55,224h174.9a24.35,24.35,0,0,0,21.33-12.19A23.51,23.51,0,0,0,236.8,188.09ZM222.93,203.8a8.5,8.5,0,0,1-7.48,4.2H40.55a8.5,8.5,0,0,1-7.48-4.2,7.59,7.59,0,0,1,0-7.72L120.52,44.21a8.75,8.75,0,0,1,15,0l87.45,151.87A7.59,7.59,0,0,1,222.93,203.8ZM120,144V104a8,8,0,0,1,16,0v40a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,180Z\"/>","x-circle":"<path d=\"M165.66,101.66,139.31,128l26.35,26.34a8,8,0,0,1-11.32,11.32L128,139.31l-26.34,26.35a8,8,0,0,1-11.32-11.32L116.69,128,90.34,101.66a8,8,0,0,1,11.32-11.32L128,116.69l26.34-26.35a8,8,0,0,1,11.32,11.32ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z\"/>"};
+const ICON_PATHS = {"user":"<path d=\"M230.92,212c-15.23-26.33-38.7-45.21-66.09-54.16a72,72,0,1,0-73.66,0C63.78,166.78,40.31,185.66,25.08,212a8,8,0,1,0,13.85,8c18.84-32.56,52.14-52,89.07-52s70.23,19.44,89.07,52a8,8,0,1,0,13.85-8ZM72,96a56,56,0,1,1,56,56A56.06,56.06,0,0,1,72,96Z\"/>","arrow-left":"<path d=\"M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z\"/>","arrows-left-right":"<path d=\"M213.66,181.66l-32,32a8,8,0,0,1-11.32-11.32L188.69,184H48a8,8,0,0,1,0-16H188.69l-18.35-18.34a8,8,0,0,1,11.32-11.32l32,32A8,8,0,0,1,213.66,181.66Zm-139.32-64a8,8,0,0,0,11.32-11.32L67.31,88H208a8,8,0,0,0,0-16H67.31L85.66,53.66A8,8,0,0,0,74.34,42.34l-32,32a8,8,0,0,0,0,11.32Z\"/>","caret-right":"<path d=\"M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z\"/>","chart-bar":"<path d=\"M224,200h-8V40a8,8,0,0,0-8-8H152a8,8,0,0,0-8,8V80H96a8,8,0,0,0-8,8v40H48a8,8,0,0,0-8,8v64H32a8,8,0,0,0,0,16H224a8,8,0,0,0,0-16ZM160,48h40V200H160ZM104,96h40V200H104ZM56,144H88v56H56Z\"/>","chart-line-up":"<path d=\"M232,208a8,8,0,0,1-8,8H32a8,8,0,0,1-8-8V48a8,8,0,0,1,16,0V156.69l50.34-50.35a8,8,0,0,1,11.32,0L128,132.69,180.69,80H160a8,8,0,0,1,0-16h40a8,8,0,0,1,8,8v40a8,8,0,0,1-16,0V91.31l-58.34,58.35a8,8,0,0,1-11.32,0L96,123.31l-56,56V200H224A8,8,0,0,1,232,208Z\"/>","check-circle":"<path d=\"M173.66,98.34a8,8,0,0,1,0,11.32l-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35A8,8,0,0,1,173.66,98.34ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z\"/>","clock":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z\"/>","coins":"<path d=\"M184,89.57V84c0-25.08-37.83-44-88-44S8,58.92,8,84v40c0,20.89,26.25,37.49,64,42.46V172c0,25.08,37.83,44,88,44s88-18.92,88-44V132C248,111.3,222.58,94.68,184,89.57ZM232,132c0,13.22-30.79,28-72,28-3.73,0-7.43-.13-11.08-.37C170.49,151.77,184,139,184,124V105.74C213.87,110.19,232,122.27,232,132ZM72,150.25V126.46A183.74,183.74,0,0,0,96,128a183.74,183.74,0,0,0,24-1.54v23.79A163,163,0,0,1,96,152,163,163,0,0,1,72,150.25Zm96-40.32V124c0,8.39-12.41,17.4-32,22.87V123.5C148.91,120.37,159.84,115.71,168,109.93ZM96,56c41.21,0,72,14.78,72,28s-30.79,28-72,28S24,97.22,24,84,54.79,56,96,56ZM24,124V109.93c8.16,5.78,19.09,10.44,32,13.57v23.37C36.41,141.4,24,132.39,24,124Zm64,48v-4.17c2.63.1,5.29.17,8,.17,3.88,0,7.67-.13,11.39-.35A121.92,121.92,0,0,0,120,171.41v23.46C100.41,189.4,88,180.39,88,172Zm48,26.25V174.4a179.48,179.48,0,0,0,24,1.6,183.74,183.74,0,0,0,24-1.54v23.79a165.45,165.45,0,0,1-48,0Zm64-3.38V171.5c12.91-3.13,23.84-7.79,32-13.57V172C232,180.39,219.59,189.4,200,194.87Z\"/>","funnel":"<path d=\"M230.6,49.53A15.81,15.81,0,0,0,216,40H40A16,16,0,0,0,28.19,66.76l.08.09L96,139.17V216a16,16,0,0,0,24.87,13.32l32-21.34A16,16,0,0,0,160,194.66V139.17l67.74-72.32.08-.09A15.8,15.8,0,0,0,230.6,49.53ZM40,56h0Zm106.18,74.58A8,8,0,0,0,144,136v58.66L112,216V136a8,8,0,0,0-2.16-5.47L40,56H216Z\"/>","gear-six":"<path d=\"M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm109.94-52.79a8,8,0,0,0-3.89-5.4l-29.83-17-.12-33.62a8,8,0,0,0-2.83-6.08,111.91,111.91,0,0,0-36.72-20.67,8,8,0,0,0-6.46.59L128,41.85,97.88,25a8,8,0,0,0-6.47-.6A112.1,112.1,0,0,0,54.73,45.15a8,8,0,0,0-2.83,6.07l-.15,33.65-29.83,17a8,8,0,0,0-3.89,5.4,106.47,106.47,0,0,0,0,41.56,8,8,0,0,0,3.89,5.4l29.83,17,.12,33.62a8,8,0,0,0,2.83,6.08,111.91,111.91,0,0,0,36.72,20.67,8,8,0,0,0,6.46-.59L128,214.15,158.12,231a7.91,7.91,0,0,0,3.9,1,8.09,8.09,0,0,0,2.57-.42,112.1,112.1,0,0,0,36.68-20.73,8,8,0,0,0,2.83-6.07l.15-33.65,29.83-17a8,8,0,0,0,3.89-5.4A106.47,106.47,0,0,0,237.94,107.21Zm-15,34.91-28.57,16.25a8,8,0,0,0-3,3c-.58,1-1.19,2.06-1.81,3.06a7.94,7.94,0,0,0-1.22,4.21l-.15,32.25a95.89,95.89,0,0,1-25.37,14.3L134,199.13a8,8,0,0,0-3.91-1h-.19c-1.21,0-2.43,0-3.64,0a8.08,8.08,0,0,0-4.1,1l-28.84,16.1A96,96,0,0,1,67.88,201l-.11-32.2a8,8,0,0,0-1.22-4.22c-.62-1-1.23-2-1.8-3.06a8.09,8.09,0,0,0-3-3.06l-28.6-16.29a90.49,90.49,0,0,1,0-28.26L61.67,97.63a8,8,0,0,0,3-3c.58-1,1.19-2.06,1.81-3.06a7.94,7.94,0,0,0,1.22-4.21l.15-32.25a95.89,95.89,0,0,1,25.37-14.3L122,56.87a8,8,0,0,0,4.1,1c1.21,0,2.43,0,3.64,0a8.08,8.08,0,0,0,4.1-1l28.84-16.1A96,96,0,0,1,188.12,55l.11,32.2a8,8,0,0,0,1.22,4.22c.62,1,1.23,2,1.8,3.06a8.09,8.09,0,0,0,3,3.06l28.6,16.29A90.49,90.49,0,0,1,222.9,142.12Z\"/>","hourglass":"<path d=\"M200,75.64V40a16,16,0,0,0-16-16H72A16,16,0,0,0,56,40V76a16.07,16.07,0,0,0,6.4,12.8L114.67,128,62.4,167.2A16.07,16.07,0,0,0,56,180v36a16,16,0,0,0,16,16H184a16,16,0,0,0,16-16V180.36a16.09,16.09,0,0,0-6.35-12.77L141.27,128l52.38-39.6A16.05,16.05,0,0,0,200,75.64ZM184,216H72V180l56-42,56,42.35Zm0-140.36L128,118,72,76V40H184Z\"/>","house":"<path d=\"M219.31,108.68l-80-80a16,16,0,0,0-22.62,0l-80,80A15.87,15.87,0,0,0,32,120v96a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V160h32v56a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V120A15.87,15.87,0,0,0,219.31,108.68ZM208,208H160V152a8,8,0,0,0-8-8H104a8,8,0,0,0-8,8v56H48V120l80-80,80,80Z\"/>","info":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z\"/>","lightning":"<path d=\"M215.79,118.17a8,8,0,0,0-5-5.66L153.18,90.9l14.66-73.33a8,8,0,0,0-13.69-7l-112,120a8,8,0,0,0,3,13l57.63,21.61L88.16,238.43a8,8,0,0,0,13.69,7l112-120A8,8,0,0,0,215.79,118.17ZM109.37,214l10.47-52.38a8,8,0,0,0-5-9.06L62,132.71l84.62-90.66L136.16,94.43a8,8,0,0,0,5,9.06l52.8,19.8Z\"/>","list-checks":"<path d=\"M224,128a8,8,0,0,1-8,8H128a8,8,0,0,1,0-16h88A8,8,0,0,1,224,128ZM128,72h88a8,8,0,0,0,0-16H128a8,8,0,0,0,0,16Zm88,112H128a8,8,0,0,0,0,16h88a8,8,0,0,0,0-16ZM82.34,42.34,56,68.69,45.66,58.34A8,8,0,0,0,34.34,69.66l16,16a8,8,0,0,0,11.32,0l32-32A8,8,0,0,0,82.34,42.34Zm0,64L56,132.69,45.66,122.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32,0l32-32a8,8,0,0,0-11.32-11.32Zm0,64L56,196.69,45.66,186.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32,0l32-32a8,8,0,0,0-11.32-11.32Z\"/>","magnifying-glass":"<path d=\"M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z\"/>","moon":"<path d=\"M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.09,103.09,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z\"/>","prohibit":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm88,104a87.56,87.56,0,0,1-20.41,56.28L71.72,60.4A88,88,0,0,1,216,128ZM40,128A87.56,87.56,0,0,1,60.41,71.72L184.28,195.6A88,88,0,0,1,40,128Z\"/>","pulse":"<path d=\"M240,128a8,8,0,0,1-8,8H204.94l-37.78,75.58A8,8,0,0,1,160,216h-.4a8,8,0,0,1-7.08-5.14L95.35,60.76,63.28,131.31A8,8,0,0,1,56,136H24a8,8,0,0,1,0-16H50.85L88.72,36.69a8,8,0,0,1,14.76.46l57.51,151,31.85-63.71A8,8,0,0,1,200,120h32A8,8,0,0,1,240,128Z\"/>","scan":"<path d=\"M224,40V80a8,8,0,0,1-16,0V48H176a8,8,0,0,1,0-16h40A8,8,0,0,1,224,40ZM80,208H48V176a8,8,0,0,0-16,0v40a8,8,0,0,0,8,8H80a8,8,0,0,0,0-16Zm136-40a8,8,0,0,0-8,8v32H176a8,8,0,0,0,0,16h40a8,8,0,0,0,8-8V176A8,8,0,0,0,216,168ZM40,88a8,8,0,0,0,8-8V48H80a8,8,0,0,0,0-16H40a8,8,0,0,0-8,8V80A8,8,0,0,0,40,88ZM80,72h96a8,8,0,0,1,8,8v96a8,8,0,0,1-8,8H80a8,8,0,0,1-8-8V80A8,8,0,0,1,80,72Zm8,96h80V88H88Z\"/>","shield-check":"<path d=\"M208,40H48A16,16,0,0,0,32,56v56c0,52.72,25.52,84.67,46.93,102.19,23.06,18.86,46,25.26,47,25.53a8,8,0,0,0,4.2,0c1-.27,23.91-6.67,47-25.53C198.48,196.67,224,164.72,224,112V56A16,16,0,0,0,208,40Zm0,72c0,37.07-13.66,67.16-40.6,89.42A129.3,129.3,0,0,1,128,223.62a128.25,128.25,0,0,1-38.92-21.81C61.82,179.51,48,149.3,48,112l0-56,160,0ZM82.34,141.66a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32l-56,56a8,8,0,0,1-11.32,0Z\"/>","sun":"<path d=\"M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z\"/>","target":"<path d=\"M221.87,83.16A104.1,104.1,0,1,1,195.67,49l22.67-22.68a8,8,0,0,1,11.32,11.32l-96,96a8,8,0,0,1-11.32-11.32l27.72-27.72a40,40,0,1,0,17.87,31.09,8,8,0,1,1,16-.9,56,56,0,1,1-22.38-41.65L184.3,60.39a87.88,87.88,0,1,0,23.13,29.67,8,8,0,0,1,14.44-6.9Z\"/>","warning-circle":"<path d=\"M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z\"/>","warning":"<path d=\"M236.8,188.09,149.35,36.22h0a24.76,24.76,0,0,0-42.7,0L19.2,188.09a23.51,23.51,0,0,0,0,23.72A24.35,24.35,0,0,0,40.55,224h174.9a24.35,24.35,0,0,0,21.33-12.19A23.51,23.51,0,0,0,236.8,188.09ZM222.93,203.8a8.5,8.5,0,0,1-7.48,4.2H40.55a8.5,8.5,0,0,1-7.48-4.2,7.59,7.59,0,0,1,0-7.72L120.52,44.21a8.75,8.75,0,0,1,15,0l87.45,151.87A7.59,7.59,0,0,1,222.93,203.8ZM120,144V104a8,8,0,0,1,16,0v40a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,180Z\"/>","x-circle":"<path d=\"M165.66,101.66,139.31,128l26.35,26.34a8,8,0,0,1-11.32,11.32L128,139.31l-26.34,26.35a8,8,0,0,1-11.32-11.32L116.69,128,90.34,101.66a8,8,0,0,1,11.32-11.32L128,116.69l26.34-26.35a8,8,0,0,1,11.32,11.32ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z\"/>"};
 const icon = (name, extra = "") => `<svg class="ico ${extra}" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ""}</svg>`;
 
 /* ---------- formatting ---------- */
@@ -605,30 +623,114 @@ function narrative(o) {
   if (o.entry_guards?.profit_gated_block) { tone = "warn"; ico = "prohibit"; parts.push(`Profit-gated entries are blocked: ${esc(plain(o.entry_guards.profit_gated_block))}. Existing positions remain managed.`); }
   return `<div class="banner ${tone}" role="status">${icon(ico)}<div><p>${parts.join(" ")}</p><small>${o.live_trading_enabled ? "LIVE MODE: orders use real exchange funds." : "Real prices, simulated money, no real orders."} ${o.data_source === "postgres" ? `Database discovery refreshes hourly at :${String(o.discovery_refresh_minute ?? 5).padStart(2, "0")} UTC; only shortlisted markets receive history checks.` : `A new sweep of every coin starts ${dur(o.scan_interval_seconds)} after the last one ends`}; waiting is normal when no pair is worth the fees.</small></div></div>`;
 }
+/* The money summary: one total for this mode (labelled as every kind of trade together), what made it (funding,
+   price, fees) and which kind of trade made it. The three kinds split this mode's trades, so they add up to the
+   total; performance.groups spans every mode and is not used here. Normal (profit-gated) trades stay a row of their
+   own and are the chart's line, so research never mixes into the strategy's number. */
+const PL_PARTS = [
+  {key: "funding_total", name: "Funding", ico: "arrows-left-right", note: "received minus paid, both sides"},
+  {key: "price_pnl_total", name: "Price moves", ico: "chart-line-up", note: "long and short together; the hedge cancels most of it"},
+  {key: "fees_total", name: "Fees", ico: "coins", note: "paid to the exchanges to open and close", cost: true}];
+const PL_KINDS = [
+  {key: "strategy_summary", name: "Normal trades", ico: "shield-check", tag: "profit-gated",
+    note: "Passed every profit check. In live mode the bot opens only this kind by itself. The chart below shows these."},
+  {key: "manual_summary", name: "Your manual trades", ico: "user", tag: "manual",
+    note: "You opened these yourself; only the safety checks applied."},
+  {key: "research_summary", name: "Test trades", ico: "magnifying-glass", tag: "shadow research", paperOnly: true,
+    note: "The bot opens these to learn, even when the profit check fails. Paper only."}];
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const plValue = s => s ? s.net_pnl_total ?? s.known_net_pnl ?? null : null;
+const plBar = (v, scale) => v != null && Math.abs(v) >= 0.005 && scale
+  ? `<div class="pl-bar" aria-hidden="true"><i class="${v > 0 ? "p" : "n"}" style="width:${Math.max(1, Math.abs(v) / scale * 100).toFixed(1)}%"></i></div>` : "";
+const plRow = (name, amount, klass, lines, bar = "") => `<li><div class="pl-name">${name}</div><div class="pl-amt ${klass}">${amount}</div>${lines.filter(Boolean).map((l, i) => `<div class="pl-d${i ? "" : " lead"}">${l}</div>`).join("")}${bar}</li>`;
+const plNote = (text, ico = "info") => text ? `<p class="pl-note">${icon(ico)}<span>${text}</span></p>` : "";
+// Rounded parts can miss the rounded total by a cent; say so instead of showing a sum that does not add up.
+const plRounding = (parts, total) => parts.some(v => v == null) || total == null
+  || parts.reduce((a, v) => a + Math.round(v * 100), 0) === Math.round(total * 100) ? "" : " Each amount is rounded to the cent, so the sum can be 1 cent off.";
+const plTimes = r => r > 0.9 && r < 1.1 ? "about the same as" : `about ${r < 1.95 ? r.toFixed(1) : Math.round(r)}× what`;
+function plTally(s) {
+  return [[s.wins, "made money"], [s.losses, "lost"], [s.breakeven_trades, "broke even"], [s.no_fill_records, "never filled"],
+    [s.unpriced_closed_trades, "have no recorded result"], [s.open_trades, "still open"]].filter(([n]) => n).map(([n, w]) => `${n} ${w}`).join(", ");
+}
+function plSince(mode) {
+  const first = (data.trades || []).filter(t => t.run_mode === mode && t.opened_at && (t.state === "CLOSED" || isOpen(t))).map(t => t.opened_at).sort()[0];
+  return first ? new Date(first).toLocaleDateString([], {day: "numeric", month: "short", timeZone: "UTC"}) : "";
+}
+function plMoneyNote(s) {
+  const f = s.funding_total, fees = s.fees_total;
+  if (f == null || fees == null) return "";
+  if (f >= 0.005 && fees >= 0.005) return fees > f ? `Fees cost ${plTimes(fees / f)} funding earned.` : `Funding earned ${plTimes(f / fees)} fees cost.`;
+  if (f <= -0.005) return `Funding was negative: these trades paid ${money(-f)} more funding than they received.`;
+  return "";
+}
+function plMain(o, s) {
+  const live = o.mode === "live", n = s.closed_trades + s.open_trades, v = plValue(s);
+  const head = `<div class="pl-head"><h2 id="pl-total-h">${icon("chart-bar")}Overall result</h2><span class="chip ${live ? "bad" : "info"}">${live ? "Real money" : "Paper money · not real"}</span></div>
+    <p class="pl-scope">All ${live ? "live" : "paper"} trades together: ${live ? "normal trades and your manual trades" : "normal trades, your manual trades and test trades"}.</p>`;
+  if (!n) return `<section class="card" aria-labelledby="pl-total-h">${head}<div class="pl-hero">$0.00</div><p class="pl-say">No trades yet. The result appears here after the first trade.</p></section>`;
+  const since = plSince(o.mode), missing = (s.unpriced_open_trades || 0) + (s.unpriced_closed_trades || 0);
+  const verdict = v == null ? "No result yet" : Math.abs(v) < 0.005 ? "Broke even" : `${v < 0 ? "Lost" : "Made"} ${money(Math.abs(v))}`;
+  const parts = PL_PARTS.map(x => ({...x, v: s[x.key] == null ? null : x.cost ? -s[x.key] : s[x.key]}));
+  const scale = Math.max(0, ...parts.map(x => Math.abs(x.v || 0)));
+  return `<section class="card" aria-labelledby="pl-total-h">${head}
+    <div class="pl-hero ${cls(v)}">${signMoney(v)}</div>
+    <p class="pl-say">${verdict} on ${plural(n, "trade")}${since ? ` since ${esc(since)}` : ""}: ${plTally(s)}.</p>
+    ${s.valuation_complete === false ? `<p class="pl-say small">Not complete: ${plural(missing, "trade")} ${missing === 1 ? "has" : "have"} no value right now (no fresh price), so this counts only what is known.</p>` : ""}
+    ${s.open_trades ? `<p class="pl-say small">Open trades count at today's prices, before the fees to close them.</p>` : ""}
+    <h3 class="pl-sub">Where the money went</h3>
+    <ul class="pl-rows">${parts.map(x => plRow(`${icon(x.ico)}<span>${x.name}</span>`, signMoney(x.v), cls(x.v), [x.note], plBar(x.v, scale))).join("")}</ul>
+    ${plNote((plMoneyNote(s) + plRounding(parts.map(x => x.v), s.valuation_complete === false ? null : v)).trim())}</section>`;
+}
+function plKinds(o, p, s) {
+  const live = o.mode === "live", total = plValue(s);
+  const kinds = PL_KINDS.filter(k => !(live && k.paperOnly)).map(k => ({...k, s: p[k.key] || null, v: plValue(p[k.key])}));
+  const scale = Math.max(0, ...kinds.map(k => Math.abs(k.v || 0)));
+  const rows = kinds.map(k => {
+    const ks = k.s, n = ks ? ks.closed_trades + ks.open_trades : 0;
+    const name = `${icon(k.ico)}<span>${k.name}</span><span class="tag">${k.tag}</span>`;
+    if (!ks) return plRow(name, "n/a", "", ["Needs the updated server.", k.note]);
+    if (!n) return plRow(name, "—", "", ["No trades yet.", k.note]);
+    const counts = `${plural(n, "trade")} · ${ks.wins} won, ${ks.losses} lost${ks.breakeven_trades ? `, ${ks.breakeven_trades} even` : ""}${ks.no_fill_records ? `, ${ks.no_fill_records} not filled` : ""}${ks.open_trades ? `, ${ks.open_trades} open` : ""}${ks.avg_hold_seconds != null ? ` · held ${dur(ks.avg_hold_seconds)} on average` : ""}`;
+    return plRow(name, signMoney(k.v), cls(k.v), [counts, k.note], plBar(k.v, scale));
+  });
+  const top = total == null || Math.abs(total) < 0.005 ? null
+    : kinds.filter(k => k.v != null && Math.sign(k.v) === Math.sign(total)).sort((a, b) => Math.abs(b.v) - Math.abs(a.v))[0];
+  // One kind can be larger than the total when another kind went the other way: then name both sides instead.
+  const rest = top ? total - top.v : 0;
+  const most = !top || kinds.length < 2 || Math.abs(top.v) <= Math.abs(total) / 2 ? ""
+    : Math.abs(top.v) <= Math.abs(total) + 0.005
+      ? `Most of the ${total < 0 ? "loss" : "profit"} came from ${top.name.toLowerCase()}: <span class="nw">${signMoney(top.v)}</span> of <span class="nw">${signMoney(total)}</span>.`
+      : `${top.name} ${top.v < 0 ? "lost" : "made"} <span class="nw">${money(Math.abs(top.v))}</span>; the other kinds ${rest < 0 ? "lost" : "made"} <span class="nw">${money(Math.abs(rest))}</span> together.`;
+  return `<section class="card" aria-labelledby="pl-kinds-h"><div class="pl-head"><h2 id="pl-kinds-h">${icon("list-checks")}By kind of trade</h2></div>
+    <p class="pl-scope">The kinds together make the overall result.</p>
+    <ul class="pl-rows">${rows.join("")}</ul>
+    ${plNote((most + (live ? " Test trades are paper only, so they are not part of live results." : "") + plRounding(kinds.map(k => k.v), total)).trim())}</section>`;
+}
+function plFacts(s) {
+  const stat = (l, v, sub, klass = "") => `<div class="stat"><div class="l">${l}</div><div class="v ${klass}">${v}</div><div class="s">${sub}</div></div>`;
+  const link = t => { const asset = (data.trades || []).find(r => r.id === t.id)?.asset;
+    return `<a class="link" href="#/trades/${encodeURIComponent(t.id)}">${esc(asset ? `${asset} · ${t.id}` : t.id)}</a>`; };
+  return [
+    s.executed_closed_trades ? stat("Trades that made money", `${s.wins} of ${s.executed_closed_trades}`, `${pct(s.win_rate * 100, 0)} of finished trades${s.no_fill_records ? ` · ${s.no_fill_records} never filled, not counted` : ""}`)
+      : stat("Trades that made money", "none finished yet", "", "txt"),
+    stat("Open right now", s.open_trades ? plural(s.open_trades, "trade") : "none", s.open_trades ? (s.exposure_open_usd == null ? "position size unavailable" : `${money(s.exposure_open_usd, 0)} in open positions`) : "no money in open positions"),
+    s.best_trade ? stat("Best single trade", signMoney(s.best_trade.net), link(s.best_trade), cls(s.best_trade.net)) : stat("Best single trade", "none yet", "", "txt"),
+    s.worst_trade ? stat("Worst single trade", signMoney(s.worst_trade.net), link(s.worst_trade), cls(s.worst_trade.net)) : stat("Worst single trade", "none yet", "", "txt")
+  ].join("");
+}
 function renderOverview() {
   const o = data.overview, p = data.perf; if (!o || !p) { setHTML($("ov-kpis"), skeleton(2)); return; }
   // Static HTML can update before the Python server restarts. Never relabel a legacy combined total as gated.
-  const scoped = Boolean(p.strategy_summary), combined = p.summary, research = p.research_summary,
+  const scoped = Boolean(p.strategy_summary), combined = p.summary,
     s = p.strategy_summary || {net_pnl_total: null, funding_total: null, fees_total: null, price_pnl_total: null,
       closed_trades: 0, open_trades: 0, win_rate: null, avg_entry_seconds: null, avg_hold_seconds: null,
-      valuation_complete: false}, curve = p.strategy_cumulative || [], none = !s.closed_trades && !s.open_trades;
+      valuation_complete: false}, curve = p.strategy_cumulative || [];
   setHTML($("ov-banner"), narrative(o) + (scoped ? "" : `<div class="banner warn" role="status">${icon("warning")}<div><p>The server is still running the previous version. Profit-gated headline and curve await an approved restart. Research and all-groups totals below retain their original scope.</p></div></div>`));
-  const kpi = (lbl, ico, v, sub, klass = "", hero = false) => `<div class="kpi ${hero ? "hero" : ""}"><div class="l">${icon(ico)}${lbl}</div><div class="v ${klass}">${v}</div><div class="s">${sub}</div></div>`;
-  setHTML($("ov-kpis"), [
-     kpi("Net profit (profit-gated)", "coins", signMoney(s.net_pnl_total), !scoped ? "requires updated server" : s.valuation_complete === false ? "incomplete: some trade values unavailable" : none ? "no profit-gated trades yet" : `${o.mode === "live" ? "real funds" : "paper money"} · automatic trades only · open marks before closing costs`, cls(s.net_pnl_total), true),
-     kpi("Net funding", "arrows-left-right", signMoney(s.funding_total), "received minus paid · profit-gated", cls(s.funding_total)),
-    kpi("Fees paid", "prohibit", s.fees_total == null ? "n/a" : s.fees_total ? "−" + money(s.fees_total) : "$0.00", "entry and exit, both legs", s.fees_total ? "neg" : ""),
-     kpi("Open trades (all records)", "pulse", `${combined.open_trades}`, `${combined.exposure_open_usd == null ? "gross exposure unavailable" : money(combined.exposure_open_usd, 0) + " gross exposure"} · ${combined.closed_trades} closed records`)
-  ].join(""));
-  const stat = (l, v, klass = "") => `<div class="stat"><div class="l">${l}</div><div class="v ${klass}">${v}</div></div>`, txt = "txt";
-  setHTML($("ov-stats"), [
-     stat("Hedge price P&L", signMoney(s.price_pnl_total), cls(s.price_pnl_total)),
-    stat("Win rate (profit-gated)", s.win_rate == null ? "no executed closes yet" : `${fmt(s.win_rate * 100, 0)}% · ${s.wins} won, ${s.losses} lost, ${s.breakeven_trades || 0} flat · ${s.no_fill_records || 0} no-fill records excluded`, s.win_rate == null ? txt : ""),
-     stat("Time to enter (average, finished)", s.avg_entry_seconds == null ? "no entry finished yet" : dur(s.avg_entry_seconds), s.avg_entry_seconds == null ? txt : ""),
-     stat("Time held (average, finished)", s.avg_hold_seconds == null ? "no hold finished yet" : dur(s.avg_hold_seconds), s.avg_hold_seconds == null ? txt : ""),
-     stat("Shadow research (paper)", o.mode === "live" ? "not part of live results" : signMoney(research ? research.net_pnl_total : combined.shadow_net_pnl), cls(research?.net_pnl_total)),
-     stat(`All groups (${o.mode === "live" ? "live" : "paper"})`, signMoney(p.mode_summary ? p.mode_summary.net_pnl_total : p.included_modes ? null : combined.net_pnl_total), cls(p.mode_summary?.net_pnl_total))
-  ].join(""));
+  // The overall result is this mode only: paper and live money are never added together.
+  const all = p.mode_summary || (p.included_modes ? null : combined);
+  setHTML($("ov-kpis"), all ? plMain(o, all) + plKinds(o, p, all) : empty("The overall result needs the updated server.", "warning"));
+  $("ov-stats").hidden = !all;
+  if (all) setHTML($("ov-stats"), plFacts(all));
    const last = curve.at(-1);
   if (curve.length < 2) { setHTML($("ov-chart"), `<div class="chart-cap"><span>Profit-gated trades so far</span><b class="${cls(s.net_pnl_total)}">${signMoney(s.net_pnl_total)}</b></div>`
     + empty(s.open_trades ? "The curve starts when the first trade closes. Until then, each open trade's own profit chart is on its Charts tab." : "The curve starts when the first trade has a result.", "chart-line-up")); }

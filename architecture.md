@@ -303,10 +303,12 @@ Performance API scopes:
 
 | API field | Scope |
 |---|---|
-| `strategy_summary`, `strategy_cumulative` | Profit-gated trades; primary Overview P&L and curve |
-| `research_summary`, `research_cumulative` | Shadow research; separately displayed |
+| `mode_summary` | Every trade of the current run mode; the Overview's labelled overall result |
+| `strategy_summary`, `strategy_cumulative` | Profit-gated trades; the Overview's "Normal trades" row and the profit curve |
+| `manual_summary` | Manual trades; the Overview's "Your manual trades" row |
+| `research_summary`, `research_cumulative` | Shadow research; the Overview's "Test trades" row |
 | `summary`, `cumulative` | Combined legacy scope, explicitly labelled `summary_scope=all_groups` |
-| `groups` | Rich summaries under `profit_gated` and `shadow_research` |
+| `groups` | Rich summaries under `profit_gated`, `shadow_research` and `manual_paper`, across every run mode |
 | `known_net_pnl`, `valuation_complete` | Distinguish priced portions from complete totals |
 
 `app/tools/observe.py --audit` independently rebuilds ledger totals through GET endpoints. It reports
