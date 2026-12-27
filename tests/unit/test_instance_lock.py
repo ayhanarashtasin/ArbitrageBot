@@ -54,7 +54,9 @@ def test_acquire_and_release_twice_are_harmless(lock_path):
 def test_a_process_that_dies_leaves_no_stale_lock(lock_path):
     code = ("import sys, time; from pathlib import Path; from app.core.instance_lock import InstanceLock; "
             "InstanceLock(Path(sys.argv[1])).acquire(); print('held', flush=True); time.sleep(60)")
-    holder = subprocess.Popen([sys.executable, "-c", code, str(lock_path)], stdout=subprocess.PIPE, text=True,
+    # A Windows venv launcher spawns a second PID. Start the actual lock holder so kill() terminates it.
+    python = sys._base_executable if os.name == "nt" else sys.executable
+    holder = subprocess.Popen([python, "-c", code, str(lock_path)], stdout=subprocess.PIPE, text=True,
                               cwd=Path(__file__).resolve().parents[2])
     try:
         assert holder.stdout.readline().strip() == "held"

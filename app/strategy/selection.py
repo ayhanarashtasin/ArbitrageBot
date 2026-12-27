@@ -33,9 +33,10 @@ APR = Decimal(8760)
 
 def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[str], min_volume: Decimal,
                    count: int, source_for_venue: Callable, *,
+                   prefer_executable: bool = False,
                    skip_assets: set[str] | None = None,
                    skip_pairs: set[tuple[str, str, str]] | None = None) -> list[dict]:
-    """Provisional pair spreads. Reserve half the budget for executable routes, including alternatives."""
+    """Rank provisional spreads, retaining alternatives and filling spare slots with research routes."""
     grouped = {}
     for m in batch.markets:
         if m.coin not in excluded and (assets is None or m.coin in assets) and m.avg_volume_usd > min_volume:
@@ -90,7 +91,10 @@ def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[s
     backups = diversified([p for p in remaining if p["asset"] in primary_assets])[:backup_slots]
     tradable = (primary + backups + [p for p in remaining if p not in backups])[:reserved]
     out, keys = [], set()
-    for p in tradable + diversified(candidates):
+    # Keep the existing primary and fallback reservations. Prefer the other usable routes
+    # over research-only pairs when requested, without dropping the broader summary.
+    priority = tradable + executable if prefer_executable else tradable
+    for p in priority + diversified(candidates):
         key = (p["asset"], p["long_exchange"], p["short_exchange"])
         if key not in keys:
             keys.add(key)

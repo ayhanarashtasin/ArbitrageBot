@@ -410,6 +410,10 @@ class PublicMarketDataAdapter(ExchangeAdapter):
         self._candle_cache: dict[tuple, tuple[int, list]] = {}
         self._candle_reads: dict[tuple, asyncio.Task] = {}
 
+    async def _load_closed_candles(self, symbol: str, timeframe: str, limit: int, bucket: int):
+        """Refresh one window inside the per-symbol, per-bucket shared request."""
+        return await self.get_candles(symbol, timeframe, limit)
+
     async def get_closed_candles(self, symbol: str, timeframe: str = "1m", limit: int = 200):
         """Share closed-candle reads only until the next candle boundary. Never caches executable books."""
         seconds = TIMEFRAME_MS.get(timeframe, 60_000) / 1000
@@ -420,7 +424,7 @@ class PublicMarketDataAdapter(ExchangeAdapter):
             return list(cached[1])
 
         async def load():
-            values = await self.get_candles(symbol, timeframe, limit)
+            values = await self._load_closed_candles(symbol, timeframe, limit, bucket)
             if values and values[-1].open_time.timestamp() + seconds == bucket * seconds:
                 self._candle_cache[key] = (bucket, list(values))
                 while len(self._candle_cache) > 64:

@@ -25,6 +25,7 @@ class ZeroDeltaSettings(BaseSettings):
     db_connect_timeout_seconds: int = Field(default=5, ge=1, le=10)
     db_concurrency: int = Field(default=2, ge=1, le=4)
     research_pair_limit: int = Field(default=30, ge=2, le=200)
+    prefer_executable: bool = False
     refresh_minute: int = Field(default=5, ge=0, le=59)
     refresh_grace_minutes: int = Field(default=10, ge=0, le=30)
     # These describe the DATABASE, not the Dash presentation. No inferred units.

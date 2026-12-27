@@ -274,6 +274,7 @@ class TradingSettings(BaseSettings):
     telegram_live_commands_enabled: bool = False
     # Lowest severity sent to Telegram (every alert is still stored and logged): info | warning | critical
     telegram_min_severity: Literal["info", "warning", "critical"] = "info"
+    bybit_stream_candles: bool = False  # opt-in public 1m feed for paper mode
 
     # locked (cannot be loosened)
     max_allowed_leverage: Decimal = LOCKED_MAX_LEVERAGE

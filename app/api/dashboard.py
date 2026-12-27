@@ -73,6 +73,8 @@ def overview(rt: Runtime, *, all_scans: bool = False) -> dict[str, Any]:
                             "event_loop": rt.runner.loop_monitor.metrics() if hasattr(rt.runner, "loop_monitor") else {},
                             "public_http": {a.name: a._http.diagnostics() for a in rt.adapters.values()
                                             if hasattr(a, "_http")},
+                            "candle_feeds": {a.name: a.candle_diagnostics() for a in rt.adapters.values()
+                                             if hasattr(a, "candle_diagnostics")},
                             "zero_delta_db": rt.zd._postgres.diagnostics()
                                 if rt.zd and getattr(rt.zd, "_postgres", None) and hasattr(rt.zd._postgres, "diagnostics")
                                 else {}},
@@ -98,6 +100,8 @@ def overview(rt: Runtime, *, all_scans: bool = False) -> dict[str, Any]:
         "closed_pnl_usd": str(pnl_total),
         "limits": {"max_concurrent_trades": rt.params.max_concurrent_trades,
                     "target_notional_per_leg_usd": str(rt.params.target_notional_per_leg_usd),
+                    "min_expected_net_edge_bps": str(rt.params.min_expected_net_edge_bps),
+                    "asymmetric_interval_edge_surcharge_bps": str(rt.params.asymmetric_interval_edge_surcharge_bps),
                     "leverage": str(rt.params.target_leverage),
                     "watch_interval_seconds": rt.params.watch_interval_seconds,
                     "shadow_paper_enabled": rt.params.run_mode == "paper" and rt.params.shadow_paper_enabled,

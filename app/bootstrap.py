@@ -60,9 +60,10 @@ class Runtime:
             await client.close()
 
 
-def default_source_lookup(cache: dict) -> SourceLookup:
+def default_source_lookup(cache: dict, *, bybit_stream_candles: bool = False) -> SourceLookup:
     """Real public market-data adapters, created lazily. One instance per exchange, shared by its venues
     (for example "Binance USDT" and "Binance USDC"), so the instrument cache is shared. Unknown venues give None."""
+    from app.exchanges.bybit import BybitLinearAdapter
     from app.exchanges.registry import binding_for
 
     def lookup(zd_venue_name: str) -> ExchangeAdapter | None:
@@ -70,7 +71,10 @@ def default_source_lookup(cache: dict) -> SourceLookup:
         if binding is None:
             return None
         if binding.factory not in cache:
-            cache[binding.factory] = binding.factory()
+            if bybit_stream_candles and binding.factory is BybitLinearAdapter:
+                cache[binding.factory] = binding.factory(stream_candles=True)
+            else:
+                cache[binding.factory] = binding.factory()
         return cache[binding.factory]
 
     return lookup
@@ -146,7 +150,8 @@ def build_runtime(
                         min_severity=settings.telegram_min_severity, mode=settings.run_mode)
 
     adapters: dict = {}
-    lookup = source_for_venue or default_source_lookup(adapters)
+    lookup = source_for_venue or default_source_lookup(
+        adapters, bybit_stream_candles=settings.run_mode == "paper" and settings.bybit_stream_candles)
     earnings = EarningsCalendar(blackout_days=params.earnings_blackout_days, now=clock.now,
                                auto_fetch=settings.earnings_auto_fetch, file_path=settings.earnings_calendar_file)
     provider = LiveVenueProvider(lookup, private_clients, clock, repo) if live else PaperVenueProvider(lookup, clock, repo)

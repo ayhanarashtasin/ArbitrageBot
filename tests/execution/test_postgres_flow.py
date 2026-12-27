@@ -46,6 +46,16 @@ def test_scanner_only_fetches_shortlisted_markets_and_freezes_evidence():
     assert len(r.repo.all_trades()) == 1
 
 
+def test_supported_first_is_explicit_and_only_applies_to_paper():
+    for mode, enabled, expected in (("paper", True, True), ("paper", False, False), ("live", True, False)):
+        r, _ = rig()
+        r.kill.pause("test", "inspect discovery only")
+        r.scanner.params = r.params.model_copy(update={"run_mode": mode})
+        r.scanner.zd_settings = r.scanner.zd_settings.model_copy(update={"prefer_executable": enabled})
+        run(r.scanner.scan_all(["ALL"]))
+        assert r.scanner.discovery["prefer_executable"] is expected
+
+
 def test_selection_api_summarizes_large_evidence_without_mutating_the_frozen_pick():
     from app.api.dashboard import selection
     r, _ = rig()

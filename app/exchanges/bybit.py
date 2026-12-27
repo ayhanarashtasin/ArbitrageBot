@@ -79,8 +79,22 @@ class BybitLinearAdapter(PublicMarketDataAdapter):
     DEFAULT_BASE_URL = "https://api.bybit.com"
     TESTNET_BASE_URL = "https://api-testnet.bybit.com"  # docs "Integration guide"; never a default
 
-    def __init__(self, *, base_url: str = DEFAULT_BASE_URL, **kwargs):
+    def __init__(self, *, base_url: str = DEFAULT_BASE_URL, stream_candles: bool = False, **kwargs):
         super().__init__(base_url=base_url, **kwargs)
+        self._feed = None
+        if stream_candles and base_url == self.DEFAULT_BASE_URL:
+            from .bybit_stream import ClosedMinuteFeed
+            self._feed = ClosedMinuteFeed()
+            self._kline_lock = asyncio.Lock()
+            self._next_kline = 0.0
+
+    async def close(self) -> None:
+        await super().close()
+        if self._feed is not None:
+            await self._feed.close()
+
+    def candle_diagnostics(self) -> dict:
+        return self._feed.diagnostics() if self._feed is not None else {"enabled": False}
 
     async def _call(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         """GET a v5 endpoint and return the envelope, raising on retCode != 0."""
@@ -246,6 +260,44 @@ class BybitLinearAdapter(PublicMarketDataAdapter):
             )
 
     # ---- candles --------------------------------------------------------------------------
+    async def _paced_minutes(self, symbol: str, limit: int) -> list[Candle]:
+        # Space only backfills. Book, funding and position checks never wait for this lock.
+        loop = asyncio.get_running_loop()
+        async with self._kline_lock:
+            if (delay := self._next_kline - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            self._next_kline = loop.time() + 0.4
+        return await self.get_candles(symbol, "1m", limit)
+
+    async def _load_closed_candles(self, symbol: str, timeframe: str, limit: int, bucket: int) -> list[Candle]:
+        feed = self._feed
+        if feed is None or timeframe != "1m":
+            return await super()._load_closed_candles(symbol, timeframe, limit, bucket)
+        from .bybit_stream import MAX_GAP
+        check_positive("limit", limit, _MAX_KLINES)
+        feed.watch(symbol)
+        cached = self._candle_cache.get((symbol, timeframe, limit))
+        if cached is not None and len(cached[1]) == limit:
+            previous, history = cached
+            gap = bucket - previous
+            if 0 < gap <= MAX_GAP and gap + 1 < limit:
+                # Both bucket indices point to the still-forming minute of their respective reads.
+                tail = feed.window(symbol, previous, bucket)
+                if tail is not None:
+                    feed.stats["stream_refreshes"] += 1
+                    return history[gap:] + tail
+                # Reconcile one overlapping closed candle before joining a REST repair.
+                repair = await self._paced_minutes(symbol, gap + 1)
+                if (len(repair) == gap + 1 and repair[0] == history[-1] and
+                        all(c.open_time.timestamp() == (previous + i - 1) * 60 for i, c in enumerate(repair))):
+                    feed.stats["rest_repairs"] += 1
+                    return history[gap:] + repair[1:]
+        feed.stats["rest_windows"] += 1
+        rows = await self._paced_minutes(symbol, limit)
+        if not rows or rows[-1].open_time.timestamp() != (bucket - 1) * 60:
+            raise ExchangeRequestError(f"{self.name}: latest closed 1m candle unavailable for {symbol}")
+        return rows
+
     async def get_candles(self, symbol: str, timeframe: str = "1m", limit: int = 200,
                           include_open: bool = False) -> list[Candle]:
         """Oldest first. Only CLOSED candles by default (the still-forming candle is dropped);
@@ -260,6 +312,9 @@ class BybitLinearAdapter(PublicMarketDataAdapter):
         )
         now = self._now()
         with parsing(self.name, "kline"):
+            if self._feed is not None and timeframe == "1m" and body.get("time"):
+                # A request crossing the minute boundary can include an unfinished last bar.
+                now = min(now, ms_to_dt(body["time"]))
             candles = [
                 Candle(
                     venue=self.name, symbol=symbol, open_time=ms_to_dt(r[0]),

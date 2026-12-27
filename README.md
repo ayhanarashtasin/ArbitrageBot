@@ -11,6 +11,25 @@ cheap and a short on the venue where it is high, so price moves cancel and the f
 See [architecture.md](architecture.md) for component boundaries, the profitability model, state transitions,
 restart behavior, configuration requirements, and remaining live-readiness limitations.
 
+## Aggressive paper profile
+
+[profiles/aggressive-paper.env](profiles/aggressive-paper.env) contains a public set of overrides for an existing
+paper installation. Merge only these settings into the private `.env` and retain the venue, account and risk
+configuration. Install dependencies from `requirements.txt` with `constraints.txt` and restart the paper service.
+The default profile is unchanged. Never use this preset to switch an existing live service into paper mode.
+
+- The PostgreSQL scanner gives available, supported routes priority for all 30 history slots, retaining
+  alternatives and filling spare slots with other research candidates. The usual verification checks still apply.
+- The entry schedule is 30 minutes with a $50 child cap per leg. At a $1,000 target this usually means 20 paired
+  slices spaced 90 seconds apart. Lot sizes and wait checks can change that. The cap also sizes normal reductions.
+  Emergency timing, volatility, slippage, price-gap and portfolio limits remain in force.
+- The forecast must cover costs plus 3 bp, or 7 bp for unequal settlement intervals. A thinner margin can lead
+  to more losses. Measure filled position count and net results after fees together.
+- The optional Bybit public feed uses confirmed one-minute candles only. A REST history seeds each window.
+  A missing update triggers an overlapping REST repair or a full reload. The feed never provides order prices.
+  Inspect `/api/overview` under `runtime_metrics.candle_feeds` and `/state` under `discovery.prefer_executable`.
+  Restore your previous paper settings and restart to roll back. Live mode still requires 360-minute entries.
+
 ## The plan the bot follows
 
 1. **Identify.** Sweep every coin Zero Delta lists (about 430, most liquid first, a couple at a time with a pause after each request) and read every possible pair with its last 7 days of funding. With the PostgreSQL source (`ZERO_DELTA_SOURCE=postgres`) one sweep runs every hour, `ZERO_DELTA_REFRESH_MINUTE` past the hour, over a history-validated shortlist of `ZERO_DELTA_RESEARCH_PAIR_LIMIT` pairs; with the dash source a sweep reads every listed coin and repeats `SCAN_INTERVAL_SECONDS` (15 minutes) after the last one ends. `SCAN_ASSETS` limits it to chosen coins and `EXCLUDE_ASSETS` skips some. `EXCLUDE_VENUES` keeps whole exchanges out (for example `BloFin`, which refuses some regions).

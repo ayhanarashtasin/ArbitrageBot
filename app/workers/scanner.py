@@ -1196,9 +1196,10 @@ class Scanner:
             busy = {t.asset for t in self.repo.unfinished_trades()}
             skip_assets = busy | set(self._earnings_block)
             skip_pairs = {k for k, (until, _) in self._parked.items() if now < until}
+            prefer_executable = self.params.run_mode == "paper" and self.zd_settings.prefer_executable
             pool = screen_summary(batch, None if "ALL" in assets else set(assets), self._excluded_assets,
                 self.zd_settings.min_avg_24h_volume_usd, self.zd_settings.research_pair_limit, self._exec_source,
-                skip_assets=skip_assets, skip_pairs=skip_pairs)
+                prefer_executable=prefer_executable, skip_assets=skip_assets, skip_pairs=skip_pairs)
             self._db_candidate_markets = {}
             for p in pool:
                 self._db_candidate_markets.setdefault(p["asset"], set()).update(
@@ -1222,6 +1223,7 @@ class Scanner:
                 "summary_refresh_verified": batch.refresh_verified,
                 "scope": "best among history-validated shortlist; summary ranks are provisional",
                 "research_pair_limit": self.zd_settings.research_pair_limit, "screening": pool,
+                "prefer_executable": prefer_executable,
                 "summary_issues": [i.model_dump(mode="json") for i in batch.issues]}
             self.progress["total"] = len(self._db_markets)
             sem = asyncio.Semaphore(self.zd_settings.db_concurrency)

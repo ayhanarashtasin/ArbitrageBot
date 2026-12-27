@@ -243,6 +243,13 @@ def test_screening_uses_spreads_and_reserves_budget_for_executable_venues():
     assert [r["asset"] for r in screened] == ["SOL", "ETH"]
     assert screened[1]["provisional_apr"] == 35
     assert screened[1]["long"] == "A"
+    preferred = screen_summary(batch, None, set(), D(5_000_000), 2, sources.get, prefer_executable=True)
+    assert [r["asset"] for r in preferred] == ["ETH", "BTC"]
+    # Once all usable slots are taken, the research-only pair can still appear.
+    spare = screen_summary(batch, None, set(), D(5_000_000), 2, sources.get,
+                           prefer_executable=True, skip_assets={"ETH"})
+    assert [r["asset"] for r in spare] == ["SOL", "BTC"]
+    assert spare[0]["executable"] is False
 
 
 def test_settled_cross_check_uses_the_settlement_before_the_source_timestamp():
