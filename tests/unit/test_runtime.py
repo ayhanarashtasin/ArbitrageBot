@@ -289,3 +289,34 @@ def test_a_live_runtime_reports_live_trading_as_enabled_instead_of_always_off():
     assert c.get("/").json()["live_trading_enabled"] is True
     assert c.get("/api/overview").json()["live_trading_enabled"] is True
     asyncio.run(rt.aclose())
+
+
+@pytest.mark.parametrize("override", [
+    {"paper_execution_mode": "hybrid_maker"},
+    {"horizon_estimator": "gap_tolerant"},
+    {"vol_max_missing_1m_candles": 2},
+])
+def test_live_runtime_refuses_paper_only_profitability_amendments(override):
+    from app.exchanges.private.credentials import LiveCredentials
+    creds = LiveCredentials(_env_file=None, binance_api_key="bkey", binance_api_secret="bsecret-123",
+                            bybit_api_key="ykey", bybit_api_secret="ysecret-456")
+    with pytest.raises(LiveGateError):
+        runtime(credentials=creds, **live_kw(), **override)
+
+
+def test_paper_runtime_accepts_new_profitability_params_and_clear_block_requires_auth():
+    rt = runtime(
+        admin_api_token=TOKEN,
+        paper_execution_mode="hybrid_maker",
+        horizon_estimator="gap_tolerant",
+        vol_max_missing_1m_candles=2,
+        fast_exit_edge_floor_bps_per_hour="-2",
+        fast_exit_confirm_minutes=15,
+        exit_settlement_grace_minutes=10,
+    )
+    assert rt.params.paper_execution_mode == "hybrid_maker"
+    assert rt.params.exit_settlement_grace_minutes == 10
+    c = TestClient(create_app(rt, start_runner=False))
+    assert c.post("/admin/clear-block-new-trades", json=body()).status_code == 401
+    c_off, _ = client(admin_token=None)
+    assert c_off.post("/admin/clear-block-new-trades", json=body(), headers={"X-Admin-Token": "x"}).status_code == 403

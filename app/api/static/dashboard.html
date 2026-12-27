@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>Overview · Arbitrage Bot Console</title>
+<title>Overview · FundingrateArbitrageBot Console</title>
 <style>
 /*
   Design system (ui-ux-pro-max skill, query "financial operations monitoring dashboard", density 8, motion 2, variance 3):
@@ -69,7 +69,7 @@ td.nowrap{white-space:nowrap}
 .shell{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
 .side{background:var(--nav-bg);color:var(--nav-text);border-right:1px solid #1E293B;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:var(--s5) var(--s3)}
 .brand{display:flex;align-items:center;gap:var(--s3);padding:0 var(--s3) var(--s5);text-decoration:none;color:#F8FAFC}
-.brand-mark{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:#22C55E;color:#0F172A}
+.brand-mark{width:32px;height:32px;flex:none;border-radius:9px;display:grid;place-items:center;background:#22C55E;color:#0F172A}
 .brand b{display:block;font-size:.98rem;letter-spacing:-.01em}
 .brand small{display:block;font-size:.72rem;color:var(--nav-muted);letter-spacing:.06em;text-transform:uppercase}
 .nav{list-style:none;margin:0;padding:0;display:grid;gap:2px}
@@ -269,6 +269,30 @@ details[open]>summary::before{transform:rotate(45deg)}
 .chart-cap{display:flex;justify-content:space-between;gap:var(--s3);font-size:.8rem;color:var(--text-muted);margin-bottom:var(--s2)}
 .chart-cap b{font:600 .95rem var(--mono);color:var(--text)}
 
+/* daily performance */
+.calendar-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(170px,.32fr);gap:var(--s4);align-items:start}
+.calendar-nav{display:grid;grid-template-columns:auto 1fr auto;gap:var(--s2);align-items:center;margin-bottom:var(--s2);text-align:center}
+.calendar-nav .btn{min-width:40px;justify-content:center}
+.calendar-nav [data-month-step="1"] .ico{transform:rotate(180deg)}
+.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:var(--s2)}
+.calendar-weekday{font-size:.75rem;font-weight:600;text-align:center;color:var(--text-muted)}
+.calendar-day{display:flex;flex-direction:column;justify-content:space-between;gap:2px;min-height:76px;padding:var(--s2);
+  border:1px solid var(--border-soft);border-radius:var(--r);background:var(--surface-2);overflow-wrap:anywhere}
+.calendar-day.pos{border-color:var(--pos-soft);background:var(--pos-soft)}
+.calendar-day.neg{border-color:var(--neg-soft);background:var(--neg-soft)}
+.calendar-day[aria-current="date"]{border-color:var(--info-fill)}
+.calendar-day time,.calendar-day small{font-size:.73rem;color:var(--text-muted)}
+.calendar-day strong{font-size:clamp(.72rem,1.25vw,1rem)}
+.calendar-day.quiet strong{color:var(--text-muted)}
+.calendar-summary{background:var(--surface-2);border:1px solid var(--border-soft);border-radius:var(--r);padding:var(--s4)}
+.calendar-total{display:block;font-size:1.5rem;margin-top:var(--s1);overflow-wrap:anywhere}
+.calendar-stats{margin:var(--s3) 0 0;font-size:.82rem}
+.calendar-stats div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px var(--s2);padding:6px 0;border-top:1px solid var(--border-soft)}
+.calendar-stats dt{color:var(--text-muted)}
+.calendar-stats dd{margin:0}
+@media (max-width:760px){.calendar-layout{grid-template-columns:1fr}}
+@media (max-width:480px){.calendar-grid{gap:var(--s1)}.calendar-day{min-height:60px;padding:var(--s1)}.calendar-day small{font-size:.65rem}}
+
 @media (max-width:1100px){.pl-grid{grid-template-columns:1fr}}
 @media (max-width:1200px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:nth-child(3){border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--border-soft)}
   .cols-main{grid-template-columns:1fr}.funnel{grid-template-columns:repeat(4,minmax(0,1fr))}.hero-row{grid-template-columns:1fr 1fr}.hero-row>:first-child{grid-column:1/-1}}
@@ -278,7 +302,7 @@ details[open]>summary::before{transform:rotate(45deg)}
 @media (max-width:640px){body{font-size:14.5px}main{padding:var(--s4) var(--s4) var(--s6)}.stat{padding:var(--s3) var(--s4)}
   .cols-2,.stepper,.hero-row{grid-template-columns:1fr}.funnel{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:var(--s4)}.big{font-size:1.9rem}
   .kv{grid-template-columns:1fr}.kv dd{margin-bottom:6px}.phase-legend{grid-template-columns:1fr}.top-actions{margin-left:0;width:100%;justify-content:space-between}.search{min-width:0;flex:1}
-  .brand b{display:none}.hbar{grid-template-columns:minmax(0,1fr) 70px 36px}
+  .brand b{font-size:.75rem;line-height:1.2}.hbar{grid-template-columns:minmax(0,1fr) 70px 36px}
   .btn .lbl{display:none}.btn{min-width:40px;justify-content:center}
   .table-wrap table{min-width:max(100%,660px)}.card-head>span.muted{flex-basis:100%}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
@@ -288,8 +312,8 @@ details[open]>summary::before{transform:rotate(45deg)}
 <a class="skip" href="#main">Skip to content</a>
 <div class="shell">
   <aside class="side" aria-label="Main navigation">
-    <a class="brand" href="#/overview" aria-label="Arbitrage Bot Console, overview">
-      <span class="brand-mark" id="brand-icon"></span><span><b>Arbitrage Bot</b><small>Console</small></span>
+    <a class="brand" href="#/overview" aria-label="FundingrateArbitrageBot Console, overview">
+      <span class="brand-mark" id="brand-icon"></span><span><b>Fundingrate<wbr>ArbitrageBot</b><small>Console</small></span>
     </a>
     <nav aria-label="Sections"><ul class="nav" id="nav"></ul></nav>
     <div class="side-foot" id="side-mode">Read-only dashboard.</div>
@@ -313,7 +337,23 @@ details[open]>summary::before{transform:rotate(45deg)}
         <div id="ov-banner"></div>
         <div class="pl-grid" id="ov-kpis"></div>
         <div class="stats" id="ov-stats"></div>
-        <div class="grid cols-main">
+        <section class="card" aria-labelledby="calendar-heading">
+          <div class="card-head"><h2 id="calendar-heading">Daily performance</h2><span class="muted" id="calendar-scope"></span></div>
+          <div id="calendar-loading" class="skeleton" aria-label="Loading trade history"></div>
+          <div class="calendar-layout" id="calendar-content" hidden>
+            <div>
+              <div class="calendar-nav" id="calendar-nav">
+                <button class="btn" type="button" data-month-step="-1" aria-label="Previous month"></button>
+                <h3 id="calendar-month" aria-live="polite"></h3>
+                <button class="btn" type="button" data-month-step="1" aria-label="Next month"></button>
+              </div>
+              <div class="calendar-grid" id="calendar-grid"></div>
+            </div>
+            <div class="calendar-summary" id="calendar-summary"></div>
+          </div>
+          <p class="note" id="calendar-note"></p>
+        </section>
+        <div class="grid cols-main mt">
           <div class="card"><div class="card-head"><h2>Net profit over time</h2><span class="muted" style="font-size:.8rem">profit-gated trades only; research shown separately</span></div><div id="ov-chart"></div></div>
           <div class="card"><div class="card-head"><h2>Open trades</h2><a href="#/trades">All trades<span id="i-arrow1"></span></a></div><div id="ov-open"></div></div>
         </div>
@@ -529,7 +569,7 @@ const ENTRY_STOP = {entry_time_limit: "time limit reached", edge_decayed: "fundi
 const NAV = [["overview", "Overview", "house"], ["trades", "Trades", "arrows-left-right"], ["plan", "The plan", "target"], ["scanner", "Scanner", "scan"],
   ["market", "Market", "chart-bar"], ["decisions", "Decisions", "list-checks"], ["settings", "Settings", "gear-six"]];
 const TITLES = Object.fromEntries(NAV.map(([k, t]) => [k, t]));
-const ui = {view: "overview", tradeId: null, tab: "summary", tradeFilter: "all", decisionFilter: "all", severity: "important", paused: false, failed: false};
+const ui = {view: "overview", tradeId: null, tab: "summary", tradeFilter: "all", decisionFilter: "all", severity: "important", paused: false, failed: false, calendarMonth: null};
 let data = {}, detail = null, detailFor = null;
 
 /* ---------- routing: every view has its own address (deep links and the back button work) ---------- */
@@ -546,7 +586,7 @@ function route(userNavigated) {
   document.querySelectorAll(".view").forEach(v => { v.hidden = v.dataset.view !== ui.view; });
   const navKey = ui.view === "trade" ? "trades" : ui.view;
   document.querySelectorAll("#nav a").forEach(a => a.dataset.key === navKey ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  document.title = (ui.view === "trade" ? `Trade ${ui.tradeId}` : TITLES[ui.view]) + " · Arbitrage Bot Console";
+  document.title = (ui.view === "trade" ? `Trade ${ui.tradeId}` : TITLES[ui.view]) + " · FundingrateArbitrageBot Console";
   if (ui.view === "trade" && detailFor !== ui.tradeId) { detail = null; detailFor = null; delete errors.detail; }
   render();
   if (changed && userNavigated) refresh(true);
@@ -718,7 +758,83 @@ function plFacts(s) {
     s.worst_trade ? stat("Worst single trade", signMoney(s.worst_trade.net), link(s.worst_trade), cls(s.worst_trade.net)) : stat("Worst single trade", "none yet", "", "txt")
   ].join("");
 }
+const calendarMonth = (date, step = 0) => new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + step, 1));
+const calendarMonthLabel = new Intl.DateTimeFormat(undefined, {month: "long", year: "numeric", timeZone: "UTC"});
+const calendarDayLabel = new Intl.DateTimeFormat(undefined, {dateStyle: "full", timeZone: "UTC"});
+
+function renderPerformanceCalendar() {
+  const o = data.overview;
+  if (!o || !Array.isArray(data.trades)) return;
+  const today = new Date(o.now), todayKey = today.toISOString().slice(0, 10);
+  const current = calendarMonth(today), month = ui.calendarMonth || current, next = calendarMonth(month, 1);
+  let earliest = current;
+  const days = new Map();
+  for (const trade of data.trades) {
+    if (trade.run_mode !== o.mode || trade.state !== "CLOSED" || !trade.closed_at) continue;
+    const net = trade.money?.net;
+    if (trade.exit_reason === "no_fills" && net === 0) continue;
+    const closed = new Date(trade.closed_at);
+    if (Number.isNaN(closed.getTime())) continue;
+    if (closed < earliest) earliest = calendarMonth(closed);
+    if (closed < month || closed >= next) continue;
+    const key = closed.toISOString().slice(0, 10);
+    const day = days.get(key) || {count: 0, priced: 0, net: 0, incomplete: 0};
+    day.count += 1;
+    if (Number.isFinite(net)) {
+      day.priced += 1;
+      day.net += net;
+    }
+    if (!Number.isFinite(net) || trade.money.status === "funding_pending") day.incomplete += 1;
+    days.set(key, day);
+  }
+
+  $("calendar-loading").hidden = true;
+  $("calendar-content").hidden = false;
+  $("calendar-scope").textContent = `All ${tradeMode({run_mode: o.mode}).toLowerCase()} trades · UTC`;
+  const label = calendarMonthLabel.format(month);
+  if ($("calendar-month").textContent !== label) $("calendar-month").textContent = label;
+  $("calendar-nav").querySelector('[data-month-step="-1"]').disabled = month <= earliest;
+  $("calendar-nav").querySelector('[data-month-step="1"]').disabled = month >= current;
+
+  const cells = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(day =>
+    `<span class="calendar-weekday" aria-hidden="true">${day}</span>`);
+  cells.push(...Array((month.getUTCDay() + 6) % 7).fill('<span aria-hidden="true"></span>'));
+  for (const date = new Date(month); date < next; date.setUTCDate(date.getUTCDate() + 1)) {
+    const key = date.toISOString().slice(0, 10), day = days.get(key);
+    const net = day?.priced ? day.net : null;
+    const value = net != null ? signMoney(net) : day ? "n/a" : "—";
+    const count = day ? plural(day.count, "trade") : key > todayKey ? "Upcoming" : "No closed trades";
+    const provisional = day?.incomplete ? " · P&L incomplete" : "";
+    const description = `${calendarDayLabel.format(date)} · ${count}${day ? ` · ${value} P&L${provisional}` : ""}`;
+    cells.push(`<div class="calendar-day ${day ? cls(net) : "quiet"}"${key === todayKey ? ' aria-current="date"' : ""} title="${esc(description)}">
+      <span class="sr">${esc(description)}</span>
+      <time datetime="${key}" aria-hidden="true">${date.getUTCDate()}</time>
+      <strong class="num" aria-hidden="true">${value}${day?.incomplete ? "*" : ""}</strong>
+      ${day ? `<small aria-hidden="true">${count}</small>` : ""}</div>`);
+  }
+  setHTML($("calendar-grid"), cells.join(""));
+
+  const results = [...days.values()];
+  const values = results.filter(day => day.priced).map(day => day.net);
+  const total = values.length ? values.reduce((sum, net) => sum + net, 0) : null;
+  const amount = net => `<span class="num ${cls(net)}">${net == null ? "—" : signMoney(net)}</span>`;
+  const stats = [
+    ["Avg. day with P&L", amount(total == null ? null : total / values.length)],
+    ["Best day", amount(values.length ? Math.max(...values) : null)],
+    ["Worst day", amount(values.length ? Math.min(...values) : null)],
+    ["Days with closes", days.size],
+    ["Closed trades", results.reduce((sum, day) => sum + day.count, 0)],
+  ];
+  setHTML($("calendar-summary"), `<h3>Monthly realized P&L</h3><strong class="calendar-total">${amount(total)}</strong>
+    <dl class="calendar-stats">${stats.map(([name, value]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("")}</dl>`);
+  const incomplete = results.reduce((sum, day) => sum + day.incomplete, 0);
+  $("calendar-note").textContent = (days.size ? "" : "No trades closed this month. ")
+    + "Net P&L is recorded on the day a trade closes. No-fill records are excluded."
+    + (incomplete ? ` * ${plural(incomplete, "trade")} with pending funding or missing P&L; totals use the amounts recorded so far.` : "");
+}
+
 function renderOverview() {
+  renderPerformanceCalendar();
   const o = data.overview, p = data.perf; if (!o || !p) { setHTML($("ov-kpis"), skeleton(2)); return; }
   // Static HTML can update before the Python server restarts. Never relabel a legacy combined total as gated.
   const scoped = Boolean(p.strategy_summary), combined = p.summary,
@@ -935,7 +1051,8 @@ function entryReason(d) {
 /* ---------- the plan: identify, select, simulate, then verify and trade ---------- */
 /* "Already trading": the trade covering the coin (a manual trade or another route) is not this pick's own trial, so the
    server sends no trade_id. Link the coin's open trade, as Market does. */
-const forwardTrade = r => r.forward?.trade_id || (r.forward?.status === "active" ? data.overview?.open_trade_by_asset?.[r.asset] : null) || null;
+const routeKey = r => `${r.asset}|${r.long}|${r.short}`;
+const forwardTrade = r => r.forward?.trade_id || (r.forward?.status === "active" ? data.overview?.open_trade_by_route?.[routeKey(r)] || data.overview?.open_trade_by_asset?.[r.asset] : null) || null;
 function picksTable(rows, emptyText, metric) {
    if (!rows.length) return empty(esc(emptyText), "target");
   return table([["#", "num"], ["Coin"], ["Long"], ["Short"], [`7-day ${metricName(metric)} APR`, "num"], ["Provider snapshot APR", "num"], ["Positive hours", "num"], ["Replay (pick week)", "num"], ["Forward trial"], ["Availability"]],
@@ -1061,7 +1178,9 @@ function marketEntryBlock(r) {
   return null;
 }
 function marketEntryCell(r) {
-  const active = data.overview?.open_trade_by_asset?.[r.asset];
+  // Paper: one manual trade per route, so another route of a held coin can still open (project.md section 86).
+  const o = data.overview;
+  const active = o?.open_trade_by_route?.[routeKey(r)] || (o?.mode === "paper" ? null : o?.open_trade_by_asset?.[r.asset]);
   if (active) return `<a class="link" href="#/trades/${encodeURIComponent(active)}">View existing trade</a>`;
   const blocked = marketEntryBlock(r);
   if (blocked) return `<span class="muted">${esc(blocked)}</span>`;
@@ -1260,6 +1379,14 @@ function schedule() {
 }
 
 /* ---------- interactions (delegated, so re-rendering never loses a handler) ---------- */
+$("calendar-nav").addEventListener("click", e => {
+  const button = e.target.closest("button[data-month-step]");
+  if (!button || !data.overview) return;
+  const current = calendarMonth(new Date(data.overview.now));
+  const target = calendarMonth(ui.calendarMonth || current, Number(button.dataset.monthStep));
+  ui.calendarMonth = target < current ? target : null;
+  renderPerformanceCalendar();
+});
 document.addEventListener("click", e => {
   const tr = e.target.closest("tr.clickable");
   if (tr && !e.target.closest("a,button,summary")) { location.hash = tr.dataset.href; return; }
@@ -1287,6 +1414,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) refr
 let resizeTimer = null; window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 200); });
 try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
 $("brand-icon").innerHTML = icon("arrows-left-right");
+$("calendar-nav").querySelectorAll("button").forEach(button => { button.innerHTML = icon("arrow-left"); });
 ["i-arrow1", "i-arrow2", "i-arrow3"].forEach(id => { $(id).innerHTML = icon("caret-right"); });
 ["i-search1", "i-search2", "i-search3"].forEach(id => { $(id).innerHTML = icon("magnifying-glass"); });
 route(false); refresh(true).finally(schedule);

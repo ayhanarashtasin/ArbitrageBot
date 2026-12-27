@@ -32,8 +32,10 @@ that estimate and is_predicted=True. Settled rates come from get_funding_history
 
 FUNDING INTERVAL: taken per symbol from /fapi/v1/fundingInfo (fundingIntervalHours, 8 for BTC/ETH/SOL,
 4 or 1 for some alts; the interval matches the real settlement spacing in the funding history). No
-default is assumed: a symbol missing from fundingInfo has funding_interval_hours None, and
-get_funding_info() then raises instead of guessing. The interval comes from the instrument cache
+default is assumed: a symbol missing from fundingInfo has funding_interval_hours None on InstrumentMeta,
+and get_funding_info() infers it ONLY from the exact standard {1, 2, 4, 8, 12, 24}h settled spacing of
+/fapi/v1/fundingRate (cached until the next instrument reload), raising ExchangeRequestError if fewer
+than 2 rows are returned or spacing is non-standard. The interval comes from the instrument cache
 (TTL 10 minutes) so a change made by Binance shows up within one TTL.
 
 Not obtainable from public endpoints, therefore None: max_leverage (needs the signed
@@ -67,6 +69,8 @@ _PERPETUAL_TYPES = frozenset({"PERPETUAL", "TRADIFI_PERPETUAL"})
 _DEPTH_LIMITS = (5, 10, 20, 50, 100, 500, 1000)  # documented valid values for /fapi/v1/depth
 _MAX_KLINES = 1500  # verified live: limit=1500 returns 1500 rows, 1501 is rejected (-1130)
 _MAX_FUNDING_HISTORY = 1000  # documented maximum for /fapi/v1/fundingRate
+_STANDARD_FUNDING_INTERVAL_HOURS = (1, 2, 4, 8, 12, 24)
+_FUNDING_SPACING_TOLERANCE_SECONDS = 5.0  # Binance fundingTime carries small ms jitter around the hour
 _INTERVALS = {  # project timeframe -> Binance interval (each verified live)
     "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "2h": "2h",
     "4h": "4h", "6h": "6h", "8h": "8h", "12h": "12h", "1d": "1d",
@@ -80,6 +84,7 @@ class BinanceUsdmAdapter(PublicMarketDataAdapter):
 
     def __init__(self, *, base_url: str = DEFAULT_BASE_URL, **kwargs):
         super().__init__(base_url=base_url, **kwargs)
+        self._inferred_intervals: dict[str, Decimal] = {}
 
     # ---- time -----------------------------------------------------------------------------
     async def get_server_time(self) -> datetime:
@@ -108,6 +113,7 @@ class BinanceUsdmAdapter(PublicMarketDataAdapter):
                             type(exc).__name__)
         if raw_symbols and not result:
             raise ExchangeRequestError(f"{self.name}: no exchangeInfo symbol could be parsed")
+        self._inferred_intervals.clear()
         return result
 
     def _parse_instrument(self, raw: dict, interval_hours: Decimal | None, received_at: datetime) -> InstrumentMeta:
@@ -138,12 +144,35 @@ class BinanceUsdmAdapter(PublicMarketDataAdapter):
         )
 
     # ---- funding --------------------------------------------------------------------------
+    async def _infer_funding_interval(self, symbol: str) -> Decimal | None:
+        """Infer a missing funding interval strictly from consecutive settled timestamps.
+
+        Accepts only standard {1, 2, 4, 8, 12, 24}h spacing (with small ms jitter tolerance) and
+        caches the result until the next instrument cache reload. Never assumes a default.
+        """
+        cached = self._inferred_intervals.get(symbol)
+        if cached is not None:
+            return cached
+        history = await self.get_funding_history(symbol, limit=2)
+        if len(history) < 2:
+            return None
+        diff_seconds = (history[-1][0] - history[-2][0]).total_seconds()
+        for hours in _STANDARD_FUNDING_INTERVAL_HOURS:
+            if abs(diff_seconds - hours * 3600) <= _FUNDING_SPACING_TOLERANCE_SECONDS:
+                interval = Decimal(hours)
+                self._inferred_intervals[symbol] = interval
+                return interval
+        return None
+
     async def get_funding_info(self, symbol: str) -> FundingInfo:
         data, meta = await asyncio.gather(
             self._http.get_json("/fapi/v1/premiumIndex", params={"symbol": symbol}),
             self.get_instrument_metadata(symbol),
         )
-        if meta.funding_interval_hours is None:
+        interval = meta.funding_interval_hours
+        if interval is None:
+            interval = await self._infer_funding_interval(symbol)
+        if interval is None:
             raise ExchangeRequestError(f"{self.name}: no funding interval published for {symbol}")
         with parsing(self.name, "premiumIndex"):
             if data["symbol"] != symbol:
@@ -152,7 +181,7 @@ class BinanceUsdmAdapter(PublicMarketDataAdapter):
                 venue=self.name,
                 symbol=symbol,
                 funding_rate=dec(data["lastFundingRate"]),  # running estimate, see module docstring
-                interval_hours=meta.funding_interval_hours,
+                interval_hours=interval,
                 next_funding_time=opt_ms_to_dt(data["nextFundingTime"]),
                 is_predicted=True,
                 mark_price=dec(data["markPrice"]),

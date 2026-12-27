@@ -368,3 +368,172 @@ def test_query_timeout_metrics_and_logs_do_not_expose_credentials(monkeypatch, c
     assert d["queries"] == d["failed_queries"] == d["timeouts"] == 1
     assert d["statement_budget_ms"] == 12000
     assert "timeout" in caplog.text and "secret-password" not in caplog.text
+
+
+def test_predicted_snapshot_just_before_settlement_verifies_against_period_end_settlement():
+    from tests.unit.helpers import funding
+    p, db, _ = provider(db_funding_kind="predicted")
+    for rows in db.data.values():
+        for row in rows:
+            row["nextfundingtime"] = None
+    pair = generate_pairs(run(p.fetch_asset("BTC")), p._settings)[0]
+    # Zero Delta snapshot was at END + 59m05s (just before the (END + 1h) settlement).
+    # Direct polling after (END + 1h) already rolled forward to the NEXT period (END + 9h).
+    settle_at = END + timedelta(hours=1)
+    later_long = funding("0", interval=8, now=settle_at).model_copy(
+        update={"next_funding_time": settle_at + timedelta(hours=8)})
+    later_short = funding("0.0001", interval=8, now=settle_at).model_copy(
+        update={"next_funding_time": settle_at + timedelta(hours=8)})
+    # Wait vs pass: 8h interval in provider fixture -> settled fraction = 0.0024 for rate_per_hour 0.0003.
+    # Long settled = 0, short settled = 0.0024 (matching pair stats 0.03%/h = 0.0003/h).
+    checks = zero_delta_mismatch(
+        pair, later_long, later_short, D("0.00002"),
+        histories=(((settle_at, D(0)),), ((settle_at, D("0.0024")),)),
+    )
+    assert all(c.passed for c in checks)
+    # Final-minute drift beyond tolerance waits for comparable evidence rather than raising a false mismatch.
+    drifted = zero_delta_mismatch(
+        pair, later_long, later_short, D("0.00002"),
+        histories=(((settle_at, D(0)),), ((settle_at, D("0.0040")),)),
+    )
+    rate_check = next(c for c in drifted if c.name == "short_funding_rate_matches")
+    assert not rate_check.passed and rate_check.blocking == "wait" and "settled_at_period_end" in rate_check.value
+
+
+def test_screening_prioritizes_executable_pairs_with_live_positive_24h_edge():
+    rows = [
+        SummaryMarket(coin="DEAD", exchange="binance_usdt", venue_name="Binance USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(0),
+                      apr_windows={"avg_apr_7d": D(0), "avg_apr_24h": D(10)}),
+        SummaryMarket(coin="DEAD", exchange="bybit_usdt", venue_name="Bybit USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(300),
+                      apr_windows={"avg_apr_7d": D(300), "avg_apr_24h": D(-50)}),
+        SummaryMarket(coin="LIVE", exchange="binance_usdt", venue_name="Binance USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(0),
+                      apr_windows={"avg_apr_7d": D(0), "avg_apr_24h": D(0)}),
+        SummaryMarket(coin="LIVE", exchange="bybit_usdt", venue_name="Bybit USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(60),
+                      apr_windows={"avg_apr_7d": D(60), "avg_apr_24h": D(80)}),
+        SummaryMarket(coin="NONEX", exchange="x_ex", venue_name="X",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(-200)),
+        SummaryMarket(coin="NONEX", exchange="y_ex", venue_name="Y",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(200)),
+    ]
+    batch = SummaryBatch(id="batch", as_of=END, fetched_at=END, markets=tuple(rows))
+    sources = {"Binance USDT": object(), "Bybit USDT": object()}
+    screened = screen_summary(batch, None, set(), D(5_000_000), 3, sources.get)
+    assets = {r["asset"] for r in screened}
+    assert assets == {"NONEX", "LIVE", "DEAD"}
+    # With budget 2 (1 executable slot + 1 overall slot), LIVE gets the reserved executable slot ahead of DEAD.
+    tight = screen_summary(batch, None, set(), D(5_000_000), 2, sources.get)
+    assert [r["asset"] for r in tight] == ["NONEX", "LIVE"]
+
+
+def test_generate_pairs_orient_by_median_keeps_median_positive_direction():
+    p, db, _ = provider()
+    # Make Bybit slightly positive most hours (0.00024 -> +0.03 %/h) except for 10 huge negative spikes (-0.08 -> -10 %/h),
+    # so mean(Bybit - Binance) < 0 while median(Bybit - Binance) > 0.
+    bybit_rows = db.data[("BTC", "bybit_usdt")]
+    for r in bybit_rows[-20:-10]:
+        r["fundingrate"] = -0.08
+    for r in bybit_rows[:-20]:
+        r["fundingrate"] = 0.0024
+    for r in bybit_rows[-10:]:
+        r["fundingrate"] = 0.0024
+    a = run(p.fetch_asset("BTC", keep_days=14))
+    by_mean = generate_pairs(a, p._settings, orient_by="mean")[0]
+    assert by_mean.short_leg.exchange_key == "binance_usdt"
+    assert by_mean.stats.median < 0
+    by_median = generate_pairs(a, p._settings, orient_by="median")[0]
+    assert by_median.short_leg.exchange_key == "bybit_usdt"
+    assert by_median.stats.median == D("0.03")
+
+
+def test_postgres_zero_delta_mismatch_allows_5s_millisecond_tolerance():
+    from tests.unit.helpers import funding
+    # 1. Settled snapshot: venue settlement timestamp carries +3s jitter past funding_as_of -> still matches (<= 5s).
+    p, _, _ = provider(db_funding_kind="settled")
+    pair = generate_pairs(run(p.fetch_asset("BTC")), p._settings)[0]
+    as_of = pair.short_leg.funding_as_of
+    lf, sf = funding("0"), funding("0.0007")
+    checks_ok = zero_delta_mismatch(
+        pair, lf, sf, D("0.000001"),
+        histories=(((as_of + timedelta(milliseconds=150), D(0)),),
+                   ((as_of + timedelta(seconds=3), D("0.0024")),)),
+    )
+    assert all(c.passed for c in checks_ok)
+    # Beyond 5s tolerance does not match (waits for comparable evidence).
+    checks_late = zero_delta_mismatch(
+        pair, lf, sf, D("0.000001"),
+        histories=(((as_of, D(0)),), ((as_of + timedelta(seconds=6), D("0.0024")),)),
+    )
+    assert any(c.name == "short_funding_reference_available" and not c.passed and c.blocking == "wait"
+               for c in checks_late)
+
+    # 2. Predicted near-end snapshot: venue settlement timestamp has +2s jitter past leg.next_funding_time -> matches.
+    p_pred, db_pred, _ = provider(db_funding_kind="predicted")
+    settle_at = END + timedelta(hours=1)
+    for rows in db_pred.data.values():
+        for row in rows:
+            row["nextfundingtime"] = int(settle_at.timestamp() * 1000)
+    pair_pred = generate_pairs(run(p_pred.fetch_asset("BTC")), p_pred._settings)[0]
+    later_long = funding("0", interval=8, now=settle_at).model_copy(
+        update={"next_funding_time": settle_at + timedelta(hours=8)})
+    later_short = funding("0.0001", interval=8, now=settle_at).model_copy(
+        update={"next_funding_time": settle_at + timedelta(hours=8)})
+    near_ok = zero_delta_mismatch(
+        pair_pred, later_long, later_short, D("0.00002"),
+        histories=(((settle_at + timedelta(milliseconds=50), D(0)),),
+                   ((settle_at + timedelta(seconds=2), D("0.0024")),)),
+    )
+    assert all(c.passed for c in near_ok)
+    near_too_far = zero_delta_mismatch(
+        pair_pred, later_long, later_short, D("0.00002"),
+        histories=(((settle_at, D(0)),), ((settle_at + timedelta(seconds=10), D("0.0024")),)),
+    )
+    assert any(c.name == "short_funding_reference_available" and not c.passed and c.blocking == "wait"
+               for c in near_too_far)
+
+
+def test_screen_summary_excludes_skip_assets_and_skip_pairs_from_executable_slots():
+    rows = [
+        SummaryMarket(coin="BUSY", exchange="binance_usdt", venue_name="Binance USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(0)),
+        SummaryMarket(coin="BUSY", exchange="bybit_usdt", venue_name="Bybit USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(300)),
+        SummaryMarket(coin="PARK", exchange="binance_usdt", venue_name="Binance USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(0)),
+        SummaryMarket(coin="PARK", exchange="bybit_usdt", venue_name="Bybit USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(250)),
+        SummaryMarket(coin="PARK", exchange="okx", venue_name="OKX",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(180)),
+        SummaryMarket(coin="FREE", exchange="binance_usdt", venue_name="Binance USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(0)),
+        SummaryMarket(coin="FREE", exchange="bybit_usdt", venue_name="Bybit USDT",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(100)),
+        SummaryMarket(coin="NONEX", exchange="x_ex", venue_name="X",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(-400)),
+        SummaryMarket(coin="NONEX", exchange="y_ex", venue_name="Y",
+                      avg_volume_usd=D(10_000_000), avg_apr_7d=D(400)),
+    ]
+    batch = SummaryBatch(id="batch", as_of=END, fetched_at=END, markets=tuple(rows))
+    sources = {"Binance USDT": object(), "Bybit USDT": object(), "OKX": object()}
+
+    # Budget=2 (1 reserved executable slot + 1 overall slot):
+    # Skipping BUSY (asset) and (PARK, Binance USDT, Bybit USDT) promotes PARK's alternative route (Binance/OKX).
+    res = screen_summary(
+        batch, None, set(), D(5_000_000), 2, sources.get,
+        skip_assets={"BUSY"},
+        skip_pairs={("PARK", "Binance USDT", "Bybit USDT")},
+    )
+    assert [(r["asset"], r["long"], r["short"]) for r in res] == [
+        ("NONEX", "X", "Y"),
+        ("PARK", "Binance USDT", "OKX"),
+    ]
+
+    # Skipping BOTH BUSY and PARK promotes FREE into the reserved executable slot.
+    res2 = screen_summary(
+        batch, None, set(), D(5_000_000), 2, sources.get,
+        skip_assets={"BUSY", "PARK"},
+    )
+    assert [r["asset"] for r in res2] == ["NONEX", "FREE"]

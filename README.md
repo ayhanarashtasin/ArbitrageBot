@@ -23,7 +23,8 @@ restart behavior, configuration requirements, and remaining live-readiness limit
    exits and equity exits when complete prices exist; missing prices explicitly mark equity exits as untested.
 4. **Verify and trade.** Check eligible tradable pairs from the validated shortlist in rank order, not just the
     dashboard's top picks. If one pair fails or waits, check the next, including alternatives for the same coin.
-    Keep at most one open trade per coin. Entry still requires executable prices, the spread rule, fees, volatility
+    Keep at most one open trade per coin (manual paper trades: one per route, project.md §86). Entry still requires
+    executable prices, the spread rule, fees, volatility
     and the Zero Delta cross-check. With `SHADOW_PAPER_ENABLED=true` (default),
     a net-edge or portfolio rejection can instead become a clearly tagged **shadow research** trial in dedicated paper
     accounts. It keeps market safety and Alex's spread/volatility/earnings rules. The original rejection remains recorded.

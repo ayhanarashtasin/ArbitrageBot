@@ -143,6 +143,28 @@ def three_routes(monkeypatch):
     return rig, opened
 
 
+def hold(rig, trade_id, long, short, *, asset="INIT", run_mode="paper"):
+    """An unfinished trade on one route, as the repository returns it."""
+    rig.repo.create_trade(id=trade_id, asset=asset, run_mode=run_mode, long_venue=long, short_venue=short,
+                          long_symbol=f"{asset}USDT", short_symbol=f"{asset}-USDT-SWAP", state="HEDGED_OPEN",
+                          opened_at=rig.clock.now(), target_notional_per_leg=500, leverage=4, context={})
+
+
+def test_open_paper_offers_the_routes_not_open_yet_beside_an_open_trade_of_the_coin(monkeypatch):
+    """Paper keeps one trade per route, not per coin (project.md section 86): holding INIT Long Bybit / Short Binance,
+    the operator can still open INIT Long Binance / Short OKX."""
+    rig, opened = three_routes(monkeypatch)
+    hold(rig, "arb0107", "Bybit USDT", "Binance USDT")
+    fake = FakeTelegram([[message(rig.clock, "/open paper init")], tap("2)")])
+    asyncio.run(telegram(rig, fake).run(fake.stop))
+    menu, = fake.menus
+    assert [b["text"] for b in menu["buttons"]] == [
+        "1) PAPER: Long Bybit USDT / Short OKX", "2) PAPER: Long Binance USDT / Short OKX", "Cancel"]
+    assert ("Not tradable in this mode: Hyperliquid/OKX\n"
+            "Already open: arb0107 Long Bybit USDT / Short Binance USDT") in menu["text"]
+    assert opened == [("INIT", "Binance USDT", "OKX", {"source": "telegram", "user_id": USER_ID, "update_id": 200})]
+
+
 def test_open_lists_every_route_of_the_coin_and_a_tap_opens_exactly_that_route(monkeypatch):
     rig, opened = three_routes(monkeypatch)
     fake = FakeTelegram([[message(rig.clock, "/open paper init")], tap("2)")])
@@ -267,7 +289,7 @@ def test_a_tap_after_a_restart_cannot_trade(monkeypatch):
 
 @pytest.mark.parametrize(("case", "reason"), [
     ("paused", "New trades are paused (bot and manual). Send /resume to allow them. Nothing was opened."),
-    ("open_trade", "INIT already has an open trade arb0001"),
+    ("every_route_open", "INIT has no route you can open now"),
     ("no_pair", "UNLISTED has no route you can open now"),
     ("no_market", "No Market data yet"),
 ])
@@ -276,10 +298,15 @@ def test_open_explains_upfront_why_nothing_can_be_opened(case, reason, monkeypat
     coin = "INIT"
     if case == "paused":
         rig.kill.pause("operator", "test")
-    elif case == "open_trade":
-        rig.repo.create_trade(id="arb0001", asset="INIT", run_mode="paper", long_venue="Gate", short_venue="OKX",
-                              long_symbol="INITUSDT", short_symbol="INIT-USDT-SWAP", state="HEDGED_OPEN",
-                              opened_at=rig.clock.now(), target_notional_per_leg=500, leverage=4, context={})
+    elif case == "every_route_open":  # paper: one trade per route, and each tradable INIT route already has one
+        for n, (long, short) in enumerate([("Bybit USDT", "OKX"), ("Binance USDT", "OKX"),
+                                           ("Bybit USDT", "Binance USDT")], 1):
+            hold(rig, f"arb000{n}", long, short)
+        reason = (f"INIT has no route you can open now (Market {rig.clock.now():%H:%M} UTC). Nothing was opened.\n"
+                  "• Long Bybit USDT / Short OKX: already open (arb0001)\n"
+                  "• Long Binance USDT / Short OKX: already open (arb0002)\n"
+                  "• Long Bybit USDT / Short Binance USDT: already open (arb0003)\n"
+                  "• Long Hyperliquid / Short OKX: not tradable in this mode")
     elif case == "no_pair":
         coin = "UNLISTED"
     else:
@@ -488,3 +515,25 @@ def test_shutdown_does_not_wait_for_a_close_that_the_stopped_trade_loops_cannot_
         assert await asyncio.wait_for(waiting, 1) is False
 
     asyncio.run(run())
+
+
+def test_route_line_displays_median_apr_when_available(monkeypatch):
+    rig, _ = three_routes(monkeypatch)
+    commands = telegram(rig, FakeTelegram([]))
+    line = commands._route_line(1, {
+        "asset": "INIT", "long": "Bybit USDT", "short": "OKX",
+        "mean_apr": 704.0, "median_apr": 120.0, "now_apr": 445.0,
+    }, coin=True)
+    assert line == "1) INIT Long Bybit USDT / Short OKX · 7d avg 704% · 7d med 120% · now 445% APR"
+
+
+def test_status_reflects_block_new_trades_and_clears_after_clear_block(monkeypatch):
+    rig, _ = three_routes(monkeypatch)
+    rig.repo.set_kv("block_new_trades", {"reason": "trade arb0009 needs manual intervention"})
+    fake1 = FakeTelegram([[message(rig.clock, "/status", update_id=1)]])
+    asyncio.run(telegram(rig, fake1).run(fake1.stop))
+    assert "Blocked: trade arb0009 needs manual intervention" in fake1.replies[0]
+    rig.engine.clear_block_new_trades("operator", "verified flat")
+    fake2 = FakeTelegram([[message(rig.clock, "/status", update_id=2)]])
+    asyncio.run(telegram(rig, fake2).run(fake2.stop))
+    assert "Blocked:" not in fake2.replies[0]

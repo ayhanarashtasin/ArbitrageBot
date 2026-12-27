@@ -173,6 +173,21 @@ def test_edge_window_survives_a_snapshot_and_drops_readings_that_aged_out():
     assert not again.window.covered(later)
 
 
+def test_edge_window_weights_each_minute_equally_regardless_of_sampling_cadence():
+    m = EdgeDecayMonitor(P)
+    # Minute 0 (e.g. during ENTERING, polled every 5 s): 12 readings of -0.0010.
+    for sec in range(0, 60, 5):
+        m.update(T0 + timedelta(seconds=sec), T0, D("-0.0010"))
+    # Minutes 1..59 (HEDGED_OPEN, polled every 15 s): 4 readings per minute of +0.0002.
+    for minute in range(1, 60):
+        for sec in (0, 15, 30, 45):
+            m.update(T0 + timedelta(minutes=minute, seconds=sec), T0, D("0.0002"))
+    # Per-minute average weights 1 minute at -0.0010 against 59 minutes at +0.0002 -> positive (+0.00018).
+    avg = m.average()
+    assert avg is not None and avg > 0
+    assert not m.window.decayed(T0 + timedelta(minutes=59, seconds=45))
+
+
 def test_max_hold_forces_exit_even_with_good_edge():
     m = EdgeDecayMonitor(P)
     sig = m.update(T0 + timedelta(hours=P.max_hold_hours), T0, D("0.001"))
@@ -212,3 +227,97 @@ def test_moderate_imbalance_yields_to_an_equity_exit_but_outranks_normal_exit():
     bad = DeltaState(D(100), D(40))
     assert action(delta=bad, long_eq=250).action is RiskAction.CONTROLLED_EXIT  # the exit repairs delta itself
     assert action(delta=bad, normal_exit_signal=True).action is RiskAction.HEAL_DELTA  # repair before a normal exit
+
+
+# ---- fast edge decay and settlement grace ----------------------------------------------------
+
+def test_edge_window_retention_covered_for_and_mean_for():
+    from app.risk.exit_policy import EdgeWindow
+    w = EdgeWindow(timedelta(minutes=30), D(0), retention=timedelta(minutes=60))
+    for i in range(60):
+        # Minutes 0..43 strongly positive, minutes 44..59 negative (with uneven sampling cadence).
+        # At now=T0+59m30s, 15m window starts at _minute(now-15m)=T0+44m, covering minutes 44..59.
+        val = D("0.0010") if i < 44 else D("-0.0005")
+        repeats = 4 if i >= 44 else 1
+        for k in range(repeats):
+            w.add(T0 + timedelta(minutes=i, seconds=k * 10), val)
+    now = T0 + timedelta(minutes=59, seconds=30)
+    assert w.covered_for(now, timedelta(minutes=60))
+    assert w.covered_for(now, timedelta(minutes=15))
+    assert w.mean_for(now, timedelta(minutes=15)) == D("-0.0005")
+    # 30m window (minutes 29..59 -> 15 positive + 16 negative minutes) stays positive -> not decayed.
+    assert w.mean_for(now, timedelta(minutes=30)) > 0
+    assert not w.decayed(now)
+    # After snapshot/restore, sub-window queries remain intact.
+    restored = EdgeWindow(timedelta(minutes=30), D(0), retention=timedelta(minutes=60))
+    restored.restore(w.snapshot())
+    assert restored.covered_for(now, timedelta(minutes=15))
+    assert restored.mean_for(now, timedelta(minutes=15)) == D("-0.0005")
+
+
+def test_fast_edge_decay_fires_before_normal_window_and_is_never_deferred():
+    params = TradingSettings(
+        _env_file=None,
+        normal_exit_confirm_minutes=60,
+        normal_exit_edge_floor_bps_per_hour=D(0),
+        fast_exit_edge_floor_bps_per_hour=D("-2"),  # -0.0002/h
+        fast_exit_confirm_minutes=15,
+        exit_settlement_grace_minutes=10,
+    ).resolve()
+    m = EdgeDecayMonitor(params)
+    # 10 minutes of severe negative funding: not yet covered for 15m fast window.
+    for i in range(10):
+        assert m.update(T0 + timedelta(minutes=i), T0, D("-0.0005")) is None
+    # Moderate negative funding (-0.0001/h > -0.0002/h fast floor) does not trigger fast exit.
+    m_mod = EdgeDecayMonitor(params)
+    for i in range(20):
+        assert m_mod.update(T0 + timedelta(minutes=i), T0, D("-0.0001")) is None
+    # Severe negative funding (-0.0005/h <= -0.0002/h) triggers fast exit even with positive settlement 2m away!
+    sig = None
+    for i in range(10, 20):
+        now = T0 + timedelta(minutes=i)
+        sig = m.update(now, T0, D("-0.0005"), next_positive_settlement_at=now + timedelta(minutes=2))
+        if sig is not None:
+            break
+    assert sig is not None and sig.reason == "edge_decayed_fast"
+
+
+def test_normal_edge_decay_settlement_grace_deferral_and_boundaries():
+    params = TradingSettings(
+        _env_file=None,
+        normal_exit_confirm_minutes=60,
+        normal_exit_edge_floor_bps_per_hour=D(0),
+        exit_settlement_grace_minutes=10,
+    ).resolve()
+    m = EdgeDecayMonitor(params)
+    # Build 54 minutes of zero edge (slack is 5m on a 60m window, so minute 55 is the first covered minute).
+    for i in range(54):
+        assert m.update(T0 + timedelta(minutes=i), T0, D(0)) is None
+    t60 = T0 + timedelta(minutes=60)
+    # Minutes 54..59: deferred whenever an imminent positive settlement is within 10m.
+    for i in range(54, 60):
+        t = T0 + timedelta(minutes=i)
+        assert m.update(t, T0, D(0), next_positive_settlement_at=t + timedelta(minutes=5)) is None
+    # Positive settlement strictly inside (now, now + 10m] -> deferred.
+    assert m.update(t60, T0, D(0), next_positive_settlement_at=t60 + timedelta(minutes=5)) is None
+    # Exact upper boundary (now + 10m) -> deferred.
+    assert m.update(t60, T0, D(0), next_positive_settlement_at=t60 + timedelta(minutes=10)) is None
+    # Beyond grace window (now + 10m + 1s) -> NOT deferred.
+    sig = m.update(t60, T0, D(0), next_positive_settlement_at=t60 + timedelta(minutes=10, seconds=1))
+    assert sig is not None and sig.reason == "edge_decayed"
+    # None (no positive settlement) -> NOT deferred.
+    sig = m.update(t60, T0, D(0), next_positive_settlement_at=None)
+    assert sig is not None and sig.reason == "edge_decayed"
+    # Settlement at or before now (already passed) -> NOT deferred.
+    sig = m.update(t60, T0, D(0), next_positive_settlement_at=t60)
+    assert sig is not None and sig.reason == "edge_decayed"
+    sig = m.update(t60 + timedelta(seconds=1), T0, D(0), next_positive_settlement_at=t60)
+    assert sig is not None and sig.reason == "edge_decayed"
+
+
+def test_max_hold_is_never_deferred_by_settlement_grace():
+    params = TradingSettings(_env_file=None, exit_settlement_grace_minutes=15).resolve()
+    m = EdgeDecayMonitor(params)
+    now = T0 + timedelta(hours=params.max_hold_hours)
+    sig = m.update(now, T0, D("0.001"), next_positive_settlement_at=now + timedelta(minutes=1))
+    assert sig is not None and sig.reason == "max_hold_reached"

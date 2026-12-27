@@ -66,6 +66,7 @@ def test_market_button_attempts_both_paper_legs_at_once_and_uses_each_book_level
     assert sum(o["qty"] * o["price"] for o in short_orders) == pytest.approx(1.1 * 99.99 + (qty - 1.1) * 99.98)
     assert all(isinstance(leg.venue, PaperVenue) for leg in rig.engine.active["arb0001"].legs)
     assert c.get("/api/overview").json()["open_trade_by_asset"] == {"BTC": "arb0001"}
+    assert c.get("/api/overview").json()["open_trade_by_route"] == {"BTC|L|S": "arb0001"}
     perf = c.get("/api/performance").json()
     assert perf["strategy_summary"]["open_trades"] == 0 and perf["manual_summary"]["open_trades"] == 1
     assert rig.repo.funding_observations("arb0001")

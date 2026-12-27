@@ -241,3 +241,158 @@ def test_unavailable_profit_forecast_waits_without_claiming_a_negative_profit_es
     profit = next(c for c in decision.checks if c.name == "expected_net_edge")
     assert not availability.passed and availability.blocking == "wait"
     assert not profit.passed and profit.blocking == "wait" and profit.value == "unavailable"
+
+
+def test_entry_economics_wires_maker_modes_and_forces_taker_for_live_or_instant():
+    from app.strategy.verification import entry_economics
+    p_hybrid = TradingSettings(_env_file=None, paper_execution_mode="hybrid_maker",
+                               paper_maker_adverse_selection_bps=D("1.5")).resolve()
+    p_maker = TradingSettings(_env_file=None, paper_execution_mode="maker",
+                              paper_maker_adverse_selection_bps=D("1.5")).resolve()
+    long_leg = replace(data("0"), maker_fee=D("0.0002"))
+    short_leg = replace(data("0.0003"), maker_fee=D("0.00015"))
+
+    d_taker = evaluate_entry(make_pair(), long_leg, short_leg, CALM, PARAMS, now=T0)
+    d_hybrid = evaluate_entry(make_pair(), long_leg, short_leg, CALM, p_hybrid, now=T0)
+    d_maker = evaluate_entry(make_pair(), long_leg, short_leg, CALM, p_maker, now=T0)
+
+    for d, expected_mode in ((d_taker, "taker"), (d_hybrid, "hybrid_maker"), (d_maker, "maker")):
+        assert d.outcome is Outcome.ENTER
+        m = d.metrics
+        assert m["execution_mode"] == expected_mode
+        assert m["horizon_estimator"] == "strict_median"
+        # 5-component cost invariant holds across all modes (maker adverse selection folded into slippage)
+        costs = sum(D(m[k]) for k in ("entry_fees_bps", "exit_fees_bps", "adverse_spread_bps",
+                                      "entry_slippage_bps", "exit_slippage_estimate_bps"))
+        assert abs(costs - D(m["round_trip_cost_bps"])) < D("0.000001")
+    assert d_maker.metrics["forecast_model"] == d_hybrid.metrics["forecast_model"] == "settlement_twap_maker_fallback_v1"
+    for passive in (d_hybrid, d_maker):
+        assert D(passive.metrics["round_trip_cost_bps"]) < D(d_taker.metrics["round_trip_cost_bps"])
+        assert passive.metrics["exit_fees_bps"] == d_taker.metrics["exit_fees_bps"]
+
+    # Live mode and instant_entry force taker mode even if paper_execution_mode is maker.
+    live_params = p_maker.model_copy(update={"run_mode": "live"})
+    f_live, m_live = entry_economics(make_pair(), long_leg, short_leg, live_params, now=T0)
+    assert f_live.available and m_live["execution_mode"] == "taker"
+    f_inst, m_inst = entry_economics(make_pair(), long_leg, short_leg, p_maker, now=T0, instant_entry=True)
+    assert f_inst.available and m_inst["execution_mode"] == "taker"
+
+
+def test_entry_economics_wires_gap_tolerant_horizon_estimator():
+    from app.strategy.analytics import compute_edge_stats
+    # 100h positive run followed by two 1h blips: strict_median collapses to 0h, gap_tolerant keeps 72h.
+    edges = [D("0.03")] * 100 + [D(0)] * 5 + [D("0.03")] + [D(0)] * 5 + [D("0.03")]
+    stats = compute_edge_stats(edges)
+    pair = make_pair().model_copy(update={"stats": stats})
+    d_strict = evaluate_entry(pair, data("0"), data("0.0003"), CALM, PARAMS, now=T0)
+    assert d_strict.outcome is Outcome.REJECT and "expected_net_edge" in failed(d_strict)
+
+    p_gap = TradingSettings(_env_file=None, horizon_estimator="gap_tolerant", horizon_bridge_max_gap_hours=2).resolve()
+    d_gap = evaluate_entry(pair, data("0"), data("0.0003"), CALM, p_gap, now=T0)
+    assert d_gap.outcome is Outcome.ENTER
+    assert d_gap.metrics["horizon_estimator"] == "gap_tolerant"
+    assert D(d_gap.metrics["forecast_horizon_cap_hours"]) == 72
+
+
+def test_opt_in_quality_microstructure_and_interval_gates():
+    from app.notifications.entry_messages import ENTRY_CHECK_MESSAGES
+    for name in ("positive_edge_ratio", "median_7d_apr_min", "funding_intervals_match",
+                 "round_trip_crossing_spread", "entry_mid_basis", "entry_settlement_window"):
+        assert ENTRY_CHECK_MESSAGES.get(name)
+
+    # Default config adds none of the 6 opt-in checks.
+    default_names = {c.name for c in run().checks}
+    assert not (default_names & {"positive_edge_ratio", "median_7d_apr_min", "funding_intervals_match",
+                                 "round_trip_crossing_spread", "entry_mid_basis", "entry_settlement_window"})
+
+    # 1. positive_edge_ratio
+    pair_70 = make_pair().model_copy(update={"stats": make_pair().stats.model_copy(
+        update={"positive_edge_ratio": D("0.70"), "median_positive_edge_streak_hours": D(72)})})
+    p_ratio = TradingSettings(_env_file=None, min_positive_edge_ratio=D("0.75")).resolve()
+    d = evaluate_entry(pair_70, data("0"), data("0.0003"), CALM, p_ratio, now=T0)
+    assert d.outcome is Outcome.REJECT and failed(d) == {"positive_edge_ratio"}
+    p_ratio_ok = TradingSettings(_env_file=None, min_positive_edge_ratio=D("0.70")).resolve()
+    assert evaluate_entry(pair_70, data("0"), data("0.0003"), CALM, p_ratio_ok, now=T0).outcome is Outcome.ENTER
+
+    # 2. median_7d_apr_min (0.01 %/h * 8760 = 87.6% APR)
+    pair_med = make_pair(mean_pct=0.01, short_pct=0.03)
+    p_med_hi = TradingSettings(_env_file=None, min_median_7d_apr_pct=D(100)).resolve()
+    d = evaluate_entry(pair_med, data("0"), data("0.0003"), CALM, p_med_hi, now=T0)
+    assert d.outcome is Outcome.REJECT and failed(d) == {"median_7d_apr_min"}
+    p_med_ok = TradingSettings(_env_file=None, min_median_7d_apr_pct=D("87.6")).resolve()
+    assert evaluate_entry(pair_med, data("0"), data("0.0003"), CALM, p_med_ok, now=T0).outcome is Outcome.ENTER
+
+    # 3. funding_intervals_match + asymmetric-interval surcharge
+    pair_asym = make_pair().model_copy(update={
+        "short_leg": make_pair().short_leg.model_copy(update={"funding_interval_hours": D(4)})})
+    short_4h = replace(data("0.0003"), funding=funding("0.0003", interval=4))
+    p_same = TradingSettings(_env_file=None, require_same_funding_interval=True).resolve()
+    d = evaluate_entry(pair_asym, data("0"), short_4h, CALM, p_same, now=T0)
+    assert d.outcome is Outcome.REJECT and failed(d) == {"funding_intervals_match"}
+
+    # Asymmetric surcharge raises required net edge only when intervals differ.
+    p_surcharge = TradingSettings(_env_file=None, min_expected_net_edge_bps=D(10),
+                                  asymmetric_interval_edge_surcharge_bps=D(500)).resolve()
+    d_asym = evaluate_entry(pair_asym, data("0"), short_4h, CALM, p_surcharge, now=T0)
+    assert d_asym.outcome is Outcome.REJECT and failed(d_asym) == {"expected_net_edge"}
+    assert "asymmetric interval surcharge" in next(c.limit for c in d_asym.checks if c.name == "expected_net_edge")
+    # Same intervals (8h / 8h) pay zero surcharge and still ENTER.
+    assert evaluate_entry(make_pair(), data("0"), data("0.0003"), CALM, p_surcharge, now=T0).outcome is Outcome.ENTER
+
+    # 4. round_trip_crossing_spread: each book has spread 0.10 on mid 100 -> 10 bps per leg -> 20 bps RT.
+    b10 = deep_book(mid="100", spread=D("0.10"), now=T0)
+    p_rt_fail = TradingSettings(_env_file=None, max_round_trip_crossing_spread_bps=D(15)).resolve()
+    d = evaluate_entry(make_pair(), data("0", b10), data("0.0003", b10), CALM, p_rt_fail, now=T0)
+    assert d.outcome is Outcome.REJECT and failed(d) == {"round_trip_crossing_spread"}
+    assert abs(D(d.metrics["rt_crossing_spread_bps"]) - D(20)) < D("0.01")
+    p_rt_ok = TradingSettings(_env_file=None, max_round_trip_crossing_spread_bps=D(20)).resolve()
+    assert evaluate_entry(make_pair(), data("0", b10), data("0.0003", b10), CALM, p_rt_ok, now=T0).outcome is Outcome.ENTER
+
+    # 5. entry_mid_basis: short mid 99.90 vs long mid 100.00 -> ~ -10.005 bps adverse basis.
+    long_100 = deep_book(mid="100", spread=D("0.01"), now=T0)
+    short_999 = deep_book(mid="99.90", spread=D("0.01"), now=T0)
+    p_basis_fail = TradingSettings(_env_file=None, min_entry_mid_basis_bps=D("-5")).resolve()
+    d = evaluate_entry(make_pair(), data("0", long_100), data("0.0003", short_999), CALM, p_basis_fail, now=T0)
+    assert d.outcome is Outcome.REJECT and failed(d) == {"entry_mid_basis"}
+    assert D(d.metrics["entry_mid_basis_bps"]) < D("-9.9")
+    p_basis_ok = TradingSettings(_env_file=None, min_entry_mid_basis_bps=D("-15")).resolve()
+    assert evaluate_entry(make_pair(), data("0", long_100), data("0.0003", short_999), CALM, p_basis_ok, now=T0).outcome is Outcome.ENTER
+
+
+def test_entry_settlement_window_buffer_and_first_receiving_settlement():
+    from datetime import timedelta
+    # 1. Settlement buffer waits when either leg settles within (0, buffer].
+    p_buf = TradingSettings(_env_file=None, entry_settlement_buffer_minutes=15).resolve()
+    soon_short = replace(data("0.0003"), funding=funding("0.0003", interval=8).model_copy(
+        update={"next_funding_time": T0 + timedelta(minutes=10)}))
+    d_wait = evaluate_entry(make_pair(), data("0"), soon_short, CALM, p_buf, now=T0)
+    assert d_wait.outcome is Outcome.WAIT and failed(d_wait) == {"entry_settlement_window"}
+
+    safe_short = replace(data("0.0003"), funding=funding("0.0003", interval=8).model_copy(
+        update={"next_funding_time": T0 + timedelta(minutes=20)}))
+    assert evaluate_entry(make_pair(), data("0"), safe_short, CALM, p_buf, now=T0).outcome is Outcome.ENTER
+
+    # 2. entry_max_hours_to_first_settlement=2 on 8h receiving short uses max(2, 8/2) = 4h floor (never dead-blocks!).
+    p_maxh = TradingSettings(_env_file=None, entry_max_hours_to_first_settlement=D(2)).resolve()
+    short_5h = replace(data("0.0003"), funding=funding("0.0003", interval=8).model_copy(
+        update={"next_funding_time": T0 + timedelta(hours=5)}))
+    d_too_far = evaluate_entry(make_pair(), data("0"), short_5h, CALM, p_maxh, now=T0)
+    assert d_too_far.outcome is Outcome.WAIT and failed(d_too_far) == {"entry_settlement_window"}
+
+    short_4h = replace(data("0.0003"), funding=funding("0.0003", interval=8).model_copy(
+        update={"next_funding_time": T0 + timedelta(hours=4)}))
+    assert evaluate_entry(make_pair(), data("0"), short_4h, CALM, p_maxh, now=T0).outcome is Outcome.ENTER
+
+    # 3. Negative-funding long receiving (long < 0 on 4h, short < 0 paying on 8h) uses long's earliest settlement & 4h/2=2h floor.
+    pair_neg = make_pair(long_pct=-0.04, short_pct=-0.01, mean_pct=0.03)
+    pair_neg = pair_neg.model_copy(update={
+        "long_leg": pair_neg.long_leg.model_copy(update={"funding_interval_hours": D(4)})})
+    long_rec_1h = replace(data("-0.0004"), funding=funding("-0.0004", interval=4).model_copy(
+        update={"next_funding_time": T0 + timedelta(hours=1)}))
+    short_pay_7h = replace(data("-0.0001"), funding=funding("-0.0001", interval=8).model_copy(
+        update={"next_funding_time": T0 + timedelta(hours=7)}))
+    assert evaluate_entry(pair_neg, long_rec_1h, short_pay_7h, CALM, p_maxh, now=T0).outcome is Outcome.ENTER
+    long_rec_3h = replace(data("-0.0004"), funding=funding("-0.0004", interval=4).model_copy(
+        update={"next_funding_time": T0 + timedelta(hours=3)}))
+    d_neg_wait = evaluate_entry(pair_neg, long_rec_3h, short_pay_7h, CALM, p_maxh, now=T0)
+    assert d_neg_wait.outcome is Outcome.WAIT and failed(d_neg_wait) == {"entry_settlement_window"}

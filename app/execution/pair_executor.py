@@ -11,7 +11,7 @@ Rules enforced here:
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from app.core.clock import Clock
@@ -19,10 +19,12 @@ from app.core.trading_config import ResolvedParams
 from app.domain.market import InstrumentMeta, OrderBook, OrderState, OrderStatus, Side
 from app.exchanges.base import ExchangeAdapter, ExchangeError, ExchangeRequestError, OrderNotFound
 from app.execution.delta import DeltaState, compute_delta, is_flat, is_unsafe
+from app.execution.paper import PaperVenue
 from app.strategy.executable import common_lot, equal_quantity, vwap_for_notional, vwap_for_quantity
 
 D = Decimal
 EventSink = Callable[[str, dict], None]
+MAKER_HEDGE_GRACE_SECONDS = 5.0
 
 
 class SliceTooSmall(Exception):
@@ -117,6 +119,15 @@ def book_mid(book: OrderBook) -> Decimal:
     if not side:
         raise ExchangeRequestError(f"{book.venue}: empty order book for {book.symbol}")
     return side
+
+
+def _half_spread_bps(book: OrderBook) -> Decimal:
+    if book.best_bid is None or book.best_ask is None:
+        return D(0)
+    mid = (book.best_bid + book.best_ask) / 2
+    if mid <= 0:
+        return D(0)
+    return (book.best_ask - book.best_bid) / (D(2) * mid) * D(10_000)
 
 
 class PairExecutor:
@@ -275,8 +286,8 @@ class PairExecutor:
             raise SliceTooSmall(f"{leg.role}: {qty} at {price} is below the venue minimum")
         return qty
 
-    async def _pair(self, index: int, phase: str, long_args, short_args, reference) -> SliceResult:
-        long_sub, short_sub = await asyncio.gather(self._submit(*long_args), self._submit(*short_args))
+    def _emit_slice(self, index: int, phase: str, long_sub: Submission, short_sub: Submission,
+                    reference: dict[str, Decimal]) -> SliceResult:
         diff = abs((long_sub.submitted_at - short_sub.submitted_at).total_seconds()) * 1000
         result = SliceResult(index, phase, long_sub, short_sub, diff, reference)
         self._emit("slice_result", {
@@ -289,10 +300,409 @@ class PairExecutor:
         })
         return result
 
+    async def _pair(self, index: int, phase: str, long_args, short_args, reference) -> SliceResult:
+        long_sub, short_sub = await asyncio.gather(self._submit(*long_args), self._submit(*short_args))
+        return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+    # ---- paper passive maker helpers -----------------------------------------------------------
+    def _resolve_execution_mode(
+        self,
+        execution_mode: str | None,
+        *,
+        force_taker: bool = False,
+        exact_quantity: bool = False,
+    ) -> str:
+        if (
+            force_taker
+            or exact_quantity
+            or self.params.run_mode != "paper"
+            or not isinstance(self.long.venue, PaperVenue)
+            or not isinstance(self.short.venue, PaperVenue)
+        ):
+            return "taker"
+        mode = execution_mode or self.params.paper_execution_mode
+        if mode not in ("taker", "hybrid_maker", "maker"):
+            raise ValueError(f"unsupported execution_mode: {mode!r}")
+        return mode
+
+    @staticmethod
+    def _passive_price(book: OrderBook, side: Side) -> Decimal | None:
+        return book.best_bid if side is Side.BUY else book.best_ask
+
+    @staticmethod
+    def _hedge_qty(
+        filled_qty: Decimal,
+        passive_planned: Decimal,
+        other_planned: Decimal,
+        *,
+        reduce_only: bool,
+        slices_left: int = 0,
+    ) -> Decimal:
+        if reduce_only and slices_left <= 1 and filled_qty >= passive_planned:
+            return other_planned
+        return min(other_planned, filled_qty) if reduce_only else filled_qty
+
+    async def _pick_passive_leg(self, lb: OrderBook, sb: OrderBook) -> str:
+        """Deterministically choose the passive leg: wider half-spread bps, then larger taker-maker saving, then long."""
+        l_spread, s_spread = _half_spread_bps(lb), _half_spread_bps(sb)
+        lf, sf = await asyncio.gather(
+            self.long.venue.get_fee_schedule(self.long.meta.symbol),
+            self.short.venue.get_fee_schedule(self.short.meta.symbol),
+        )
+        l_saving = lf.taker_fraction - lf.maker_fraction
+        s_saving = sf.taker_fraction - sf.maker_fraction
+        if (s_spread, s_saving) > (l_spread, l_saving):
+            return "short"
+        return "long"
+
+    async def _next_passive_cid(self, leg: Leg, index: int, attempt: int, phase_code: str) -> str:
+        """Advance passive attempt number only past 0-fill CANCELED attempts so entry retries can re-quote."""
+        att = attempt
+        while True:
+            cid = client_order_id(self.trade_id, index, leg.role, att, phase_code)
+            if cid in self.pending_orders:
+                return cid
+            try:
+                existing = await leg.venue.get_order(client_order_id=cid)
+            except OrderNotFound:
+                return cid
+            if existing.status is OrderStatus.CANCELED and existing.filled_quantity == 0:
+                att += 1
+                continue
+            return cid
+
+    async def _place_passive(
+        self, leg: Leg, side: Side, qty: Decimal, cid: str, limit_price: Decimal, reduce_only: bool
+    ) -> Submission:
+        submitted_at = self.clock.now()
+        if qty <= 0:
+            return Submission(leg.role, cid, qty, side, submitted_at, None, "SKIPPED")
+        if not reduce_only and not self.entry_permitted():
+            return Submission(leg.role, cid, qty, side, submitted_at, None, "SKIPPED", "entries paused")
+        if cid in self.pending_orders:
+            order, status = await self._query_final(leg, cid)
+            if status != "UNRESOLVED":
+                self._resolved(cid)
+                return Submission(leg.role, cid, qty, side, submitted_at, order, status)
+            if order is not None and order.status is OrderStatus.NEW:
+                return Submission(leg.role, cid, qty, side, submitted_at, order, "OPEN")
+            return Submission(leg.role, cid, qty, side, submitted_at, order, "UNRESOLVED")
+        self._pending(leg, cid)
+        venue: PaperVenue = leg.venue  # type: ignore[assignment]
+        try:
+            order = await venue.place_passive_order(
+                leg.meta.symbol,
+                side,
+                qty,
+                client_order_id=cid,
+                limit_price=limit_price,
+                reduce_only=reduce_only,
+                adverse_selection_bps=self.params.paper_maker_adverse_selection_bps,
+            )
+        except ExchangeRequestError as exc:
+            order, status = await self._query_final(leg, cid)
+            if status != "UNRESOLVED":
+                self._resolved(cid)
+                return Submission(leg.role, cid, qty, side, submitted_at, order, status, str(exc))
+            if order is not None and order.status is OrderStatus.NEW:
+                return Submission(leg.role, cid, qty, side, submitted_at, order, "OPEN", str(exc))
+            return Submission(leg.role, cid, qty, side, submitted_at, order, "UNRESOLVED", str(exc))
+        except ExchangeError as exc:
+            self._resolved(cid)
+            return Submission(leg.role, cid, qty, side, submitted_at, None, "REJECTED", str(exc))
+        if order.status is OrderStatus.NEW:
+            return Submission(leg.role, cid, qty, side, submitted_at, order, "OPEN")
+        if leg.venue.is_order_final(order):
+            self._resolved(cid)
+            return Submission(leg.role, cid, qty, side, submitted_at, order, "OK")
+        return Submission(leg.role, cid, qty, side, submitted_at, order, "UNRESOLVED")
+
+    async def _poll_passive(self, leg: Leg, sub: Submission) -> Submission:
+        venue: PaperVenue = leg.venue  # type: ignore[assignment]
+        try:
+            order = await venue.poll_passive_order(sub.client_order_id)
+        except ExchangeRequestError as exc:
+            order, status = await self._query_final(leg, sub.client_order_id)
+            if status != "UNRESOLVED":
+                self._resolved(sub.client_order_id)
+                return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                                  order, status, str(exc))
+            if order is not None and order.status is OrderStatus.NEW:
+                return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                                  order, "OPEN", str(exc))
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, "UNRESOLVED", str(exc))
+        except ExchangeError as exc:
+            order, status = await self._query_final(leg, sub.client_order_id)
+            if status != "UNRESOLVED":
+                self._resolved(sub.client_order_id)
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, "REJECTED" if status == "NOT_PLACED" else status, str(exc))
+        if order.status is OrderStatus.NEW:
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, "OPEN")
+        if leg.venue.is_order_final(order):
+            self._resolved(sub.client_order_id)
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, "OK")
+        return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                          order, "UNRESOLVED")
+
+    async def _cancel_passive(self, leg: Leg, sub: Submission) -> Submission:
+        try:
+            order = await leg.venue.cancel_order(leg.meta.symbol, client_order_id=sub.client_order_id)
+            if leg.venue.is_order_final(order):
+                self._resolved(sub.client_order_id)
+                return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                                  order, "OK", sub.error)
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, "UNRESOLVED", sub.error)
+        except ExchangeError as exc:
+            order, status = await self._query_final(leg, sub.client_order_id)
+            if status != "UNRESOLVED":
+                self._resolved(sub.client_order_id)
+            return Submission(leg.role, sub.client_order_id, sub.quantity, sub.side, sub.submitted_at,
+                              order, status, str(exc))
+
+    async def _hybrid_maker_slice(
+        self,
+        index: int,
+        phase: str,
+        attempt: int,
+        lq: Decimal,
+        sq: Decimal,
+        lb: OrderBook,
+        sb: OrderBook,
+        reference: dict[str, Decimal],
+        *,
+        reduce_only: bool,
+        slices_left: int = 0,
+    ) -> SliceResult:
+        passive_phase = "q" if reduce_only else "p"
+        taker_phase = "x" if reduce_only else "s"
+        long_side = Side.SELL if reduce_only else Side.BUY
+        short_side = Side.BUY if reduce_only else Side.SELL
+        long_taker_args = (self.long, long_side, lq,
+                           client_order_id(self.trade_id, index, "long", attempt, taker_phase), reduce_only)
+        short_taker_args = (self.short, short_side, sq,
+                            client_order_id(self.trade_id, index, "short", attempt, taker_phase), reduce_only)
+
+        passive_role = await self._pick_passive_leg(lb, sb)
+        if passive_role == "long":
+            passive_leg, hedge_leg = self.long, self.short
+            passive_side, hedge_side = long_side, short_side
+            passive_qty, other_qty = lq, sq
+            passive_book = lb
+        else:
+            passive_leg, hedge_leg = self.short, self.long
+            passive_side, hedge_side = short_side, long_side
+            passive_qty, other_qty = sq, lq
+            passive_book = sb
+
+        limit_price = self._passive_price(passive_book, passive_side)
+        if limit_price is None:
+            if reduce_only:
+                return await self._pair(index, phase, long_taker_args, short_taker_args, reference)
+            raise SliceRefused(f"passive_maker_timeout: {passive_role} has no passive quote")
+
+        passive_cid = await self._next_passive_cid(passive_leg, index, attempt, passive_phase)
+        passive_sub = await self._place_passive(passive_leg, passive_side, passive_qty, passive_cid,
+                                                limit_price, reduce_only)
+
+        timeout_s = float(self.params.paper_maker_timeout_seconds)
+        poll_s = float(self.params.paper_maker_poll_seconds)
+        deadline = self.clock.now() + timedelta(seconds=timeout_s)
+        while passive_sub.status == "OPEN":
+            if not reduce_only and not self.entry_permitted():
+                break
+            remaining = (deadline - self.clock.now()).total_seconds()
+            if remaining <= 0:
+                break
+            await self.clock.sleep(min(poll_s, remaining))
+            if not reduce_only and not self.entry_permitted():
+                break
+            passive_sub = await self._poll_passive(passive_leg, passive_sub)
+
+        if passive_sub.status == "OPEN":
+            passive_sub = await self._cancel_passive(passive_leg, passive_sub)
+
+        hedge_cid = client_order_id(self.trade_id, index, hedge_leg.role, attempt, taker_phase)
+        if passive_sub.filled_quantity > 0:
+            hedge_qty = self._hedge_qty(passive_sub.filled_quantity, passive_qty, other_qty,
+                                        reduce_only=reduce_only, slices_left=slices_left)
+            hedge_sub = await self._submit(hedge_leg, hedge_side, hedge_qty, hedge_cid, reduce_only)
+            long_sub, short_sub = (passive_sub, hedge_sub) if passive_role == "long" else (hedge_sub, passive_sub)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        now = self.clock.now()
+        if passive_sub.status == "UNRESOLVED":
+            hedge_sub = Submission(hedge_leg.role, hedge_cid, other_qty, hedge_side, now, None, "SKIPPED")
+            long_sub, short_sub = (passive_sub, hedge_sub) if passive_role == "long" else (hedge_sub, passive_sub)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if passive_sub.status == "SKIPPED" or (not reduce_only and not self.entry_permitted()):
+            p_skip = Submission(passive_leg.role, passive_cid, passive_qty, passive_side, now, None,
+                                "SKIPPED", "entries paused")
+            h_skip = Submission(hedge_leg.role, hedge_cid, other_qty, hedge_side, now, None,
+                                "SKIPPED", "entries paused")
+            long_sub, short_sub = (p_skip, h_skip) if passive_role == "long" else (h_skip, p_skip)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if passive_sub.status in ("REJECTED", "NOT_PLACED"):
+            hedge_sub = Submission(hedge_leg.role, hedge_cid, other_qty, hedge_side, now, None, "SKIPPED")
+            long_sub, short_sub = (passive_sub, hedge_sub) if passive_role == "long" else (hedge_sub, passive_sub)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if reduce_only:
+            return await self._pair(index, phase, long_taker_args, short_taker_args, reference)
+        raise SliceRefused(
+            f"passive_maker_timeout: {passive_role} unfilled after {self.params.paper_maker_timeout_seconds}s"
+        )
+
+    async def _dual_maker_slice(
+        self,
+        index: int,
+        phase: str,
+        attempt: int,
+        lq: Decimal,
+        sq: Decimal,
+        lb: OrderBook,
+        sb: OrderBook,
+        reference: dict[str, Decimal],
+        *,
+        reduce_only: bool,
+        slices_left: int = 0,
+    ) -> SliceResult:
+        passive_phase = "q" if reduce_only else "p"
+        taker_phase = "x" if reduce_only else "s"
+        long_side = Side.SELL if reduce_only else Side.BUY
+        short_side = Side.BUY if reduce_only else Side.SELL
+        long_taker_args = (self.long, long_side, lq,
+                           client_order_id(self.trade_id, index, "long", attempt, taker_phase), reduce_only)
+        short_taker_args = (self.short, short_side, sq,
+                            client_order_id(self.trade_id, index, "short", attempt, taker_phase), reduce_only)
+
+        long_limit = self._passive_price(lb, long_side)
+        short_limit = self._passive_price(sb, short_side)
+        if long_limit is None or short_limit is None:
+            if reduce_only:
+                return await self._pair(index, phase, long_taker_args, short_taker_args, reference)
+            raise SliceRefused("passive_maker_timeout: missing passive quote on one or both legs")
+
+        long_cid, short_cid = await asyncio.gather(
+            self._next_passive_cid(self.long, index, attempt, passive_phase),
+            self._next_passive_cid(self.short, index, attempt, passive_phase),
+        )
+        long_sub, short_sub = await asyncio.gather(
+            self._place_passive(self.long, long_side, lq, long_cid, long_limit, reduce_only),
+            self._place_passive(self.short, short_side, sq, short_cid, short_limit, reduce_only),
+        )
+
+        timeout_s = float(self.params.paper_maker_timeout_seconds)
+        poll_s = float(self.params.paper_maker_poll_seconds)
+        deadline = self.clock.now() + timedelta(seconds=timeout_s)
+        hedge_deadline: datetime | None = None
+        abort_states = ("UNRESOLVED", "REJECTED", "NOT_PLACED")
+
+        while True:
+            l_open = long_sub.status == "OPEN"
+            s_open = short_sub.status == "OPEN"
+            l_filled = long_sub.filled_quantity > 0
+            s_filled = short_sub.filled_quantity > 0
+
+            if not l_open and not s_open:
+                break
+            if long_sub.status in abort_states or short_sub.status in abort_states:
+                break
+            if not reduce_only and not self.entry_permitted():
+                break
+
+            now = self.clock.now()
+            if (l_filled and s_open) or (s_filled and l_open):
+                if hedge_deadline is None:
+                    rem_total = max(0.0, (deadline - now).total_seconds())
+                    grace = min(MAKER_HEDGE_GRACE_SECONDS, rem_total)
+                    hedge_deadline = now + timedelta(seconds=grace)
+                active_deadline = hedge_deadline
+            else:
+                active_deadline = deadline
+
+            remaining = (active_deadline - now).total_seconds()
+            if remaining <= 0:
+                break
+
+            await self.clock.sleep(min(poll_s, remaining))
+            if not reduce_only and not self.entry_permitted():
+                break
+
+            if l_open and s_open:
+                long_sub, short_sub = await asyncio.gather(
+                    self._poll_passive(self.long, long_sub),
+                    self._poll_passive(self.short, short_sub),
+                )
+            elif l_open:
+                long_sub = await self._poll_passive(self.long, long_sub)
+            elif s_open:
+                short_sub = await self._poll_passive(self.short, short_sub)
+
+        if long_sub.status == "OPEN" and short_sub.status == "OPEN":
+            long_sub, short_sub = await asyncio.gather(
+                self._cancel_passive(self.long, long_sub),
+                self._cancel_passive(self.short, short_sub),
+            )
+        elif long_sub.status == "OPEN":
+            long_sub = await self._cancel_passive(self.long, long_sub)
+        elif short_sub.status == "OPEN":
+            short_sub = await self._cancel_passive(self.short, short_sub)
+
+        l_filled = long_sub.filled_quantity > 0
+        s_filled = short_sub.filled_quantity > 0
+
+        if l_filled and s_filled:
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if long_sub.status == "UNRESOLVED" or short_sub.status == "UNRESOLVED":
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if l_filled and not s_filled:
+            hedge_qty = self._hedge_qty(long_sub.filled_quantity, lq, sq,
+                                        reduce_only=reduce_only, slices_left=slices_left)
+            hedge_cid = client_order_id(self.trade_id, index, "short", attempt, taker_phase)
+            short_sub = await self._submit(self.short, short_side, hedge_qty, hedge_cid, reduce_only)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if s_filled and not l_filled:
+            hedge_qty = self._hedge_qty(short_sub.filled_quantity, sq, lq,
+                                        reduce_only=reduce_only, slices_left=slices_left)
+            hedge_cid = client_order_id(self.trade_id, index, "long", attempt, taker_phase)
+            long_sub = await self._submit(self.long, long_side, hedge_qty, hedge_cid, reduce_only)
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if long_sub.status == short_sub.status == "SKIPPED":
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if not reduce_only and not self.entry_permitted():
+            now = self.clock.now()
+            return self._emit_slice(
+                index, phase,
+                Submission("long", long_sub.client_order_id, lq, long_side, now, None, "SKIPPED", "entries paused"),
+                Submission("short", short_sub.client_order_id, sq, short_side, now, None, "SKIPPED", "entries paused"),
+                reference,
+            )
+
+        if long_sub.status in ("REJECTED", "NOT_PLACED") or short_sub.status in ("REJECTED", "NOT_PLACED"):
+            return self._emit_slice(index, phase, long_sub, short_sub, reference)
+
+        if reduce_only:
+            return await self._pair(index, phase, long_taker_args, short_taker_args, reference)
+        raise SliceRefused(
+            f"passive_maker_timeout: neither leg filled after {self.params.paper_maker_timeout_seconds}s"
+        )
+
     # ---- slices --------------------------------------------------------------------------------
     async def entry_slice(self, index: int, notional: Decimal, attempt: int = 1,
                           quantity: Decimal | None = None, *, exact_quantity: bool = False,
-                          enforce_slippage: bool = True) -> SliceResult:
+                          enforce_slippage: bool = True, execution_mode: str | None = None) -> SliceResult:
         """Open one hedge slice: buy the long leg and sell the short leg at the same time, the SAME quantity on each.
 
         `quantity` is the planned slice size (whole common lots). It is cut back if prices rose above the child cap,
@@ -320,13 +730,24 @@ class PairExecutor:
         self._check_min(qty, {"long": lp, "short": sp})
         self._check_slippage(lb, sb, qty, enforce_limit=enforce_slippage)
         lq = sq = qty
+        reference = {"long_price": lp, "short_price": sp}
+        mode = self._resolve_execution_mode(execution_mode, exact_quantity=exact_quantity)
+        if mode == "hybrid_maker":
+            return await self._hybrid_maker_slice(
+                index, "entry", attempt, lq, sq, lb, sb, reference, reduce_only=False
+            )
+        if mode == "maker":
+            return await self._dual_maker_slice(
+                index, "entry", attempt, lq, sq, lb, sb, reference, reduce_only=False
+            )
         return await self._pair(
             index, "entry",
             (self.long, Side.BUY, lq, client_order_id(self.trade_id, index, "long", attempt), False),
             (self.short, Side.SELL, sq, client_order_id(self.trade_id, index, "short", attempt), False),
-            {"long_price": lp, "short_price": sp})
+            reference)
 
-    async def exit_slice(self, index: int, slices_left: int, attempt: int = 1) -> SliceResult:
+    async def exit_slice(self, index: int, slices_left: int, attempt: int = 1, *,
+                         execution_mode: str | None = None, force_taker: bool = False) -> SliceResult:
         """Reduce both legs by the SAME quantity with reduce-only orders; the last slice closes whatever is left.
 
         The quantity is a whole number of common lots, taken from the smaller leg, so an exit never opens an
@@ -344,10 +765,20 @@ class PairExecutor:
             lq = sq = min(q, smaller)
         if lq <= 0 and sq <= 0:
             raise SliceTooSmall("nothing left to close")
+        reference = {"long_price": self._price(lb, Side.SELL), "short_price": self._price(sb, Side.BUY)}
+        mode = self._resolve_execution_mode(execution_mode, force_taker=force_taker)
+        if mode != "taker" and lq > 0 and sq > 0:
+            if mode == "hybrid_maker":
+                return await self._hybrid_maker_slice(
+                    index, "exit", attempt, lq, sq, lb, sb, reference, reduce_only=True, slices_left=slices_left
+                )
+            if mode == "maker":
+                return await self._dual_maker_slice(
+                    index, "exit", attempt, lq, sq, lb, sb, reference, reduce_only=True, slices_left=slices_left
+                )
         long_args = (self.long, Side.SELL, lq, client_order_id(self.trade_id, index, "long", attempt, "x"), True)
         short_args = (self.short, Side.BUY, sq, client_order_id(self.trade_id, index, "short", attempt, "x"), True)
-        return await self._pair(index, "exit", long_args, short_args,
-                                {"long_price": self._price(lb, Side.SELL), "short_price": self._price(sb, Side.BUY)})
+        return await self._pair(index, "exit", long_args, short_args, reference)
 
     # ---- imbalance repair ----------------------------------------------------------------------
     async def emergency_exit_slice(self, index: int, slices_left: int, attempt: int = 1) -> SliceResult:

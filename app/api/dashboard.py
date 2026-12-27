@@ -93,6 +93,8 @@ def overview(rt: Runtime, *, all_scans: bool = False) -> dict[str, Any]:
         "decision_outcomes": dict(outcomes),
         "open_trades": len(open_trades), "closed_trades": len(closed),
         "open_trade_by_asset": {t.asset: t.id for t in open_trades},
+        # Paper allows one manual trade per route (project.md section 86): Market checks the exact route.
+        "open_trade_by_route": {f"{t.asset}|{t.long_venue}|{t.short_venue}": t.id for t in open_trades},
         "closed_pnl_usd": str(pnl_total),
         "limits": {"max_concurrent_trades": rt.params.max_concurrent_trades,
                     "target_notional_per_leg_usd": str(rt.params.target_notional_per_leg_usd),

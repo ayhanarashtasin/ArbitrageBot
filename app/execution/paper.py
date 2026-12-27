@@ -47,6 +47,19 @@ class FillModel:
     timeout_after_fill_next: int = 0  # fill, then raise a timeout to the caller (ambiguous outcome)
     timeout_before_fill_next: int = 0  # raise a timeout WITHOUT filling
     liquidity_fraction: Decimal = D(1)  # cap on visible depth an order may consume (0..1)
+    maker_fill_on_touch: bool = False  # tests can allow a same-side touch without opposite-side liquidity
+
+
+@dataclass
+class _RestingOrder:
+    client_order_id: str
+    symbol: str
+    side: Side
+    quantity: Decimal
+    limit_price: Decimal
+    reduce_only: bool
+    adverse_selection_bps: Decimal
+    reference_price: Decimal
 
 
 @dataclass
@@ -96,6 +109,7 @@ class PaperVenue(ExchangeAdapter):
         self._positions: dict[str, _Position] = {}
         self._leverage: dict[str, Decimal] = {}
         self._orders: dict[str, OrderState] = {}
+        self._resting: dict[str, _RestingOrder] = {}
         self.fills: list[PaperFill] = []
         self.funding_payments: list[FundingPayment] = []
         self.model = FillModel()
@@ -249,7 +263,14 @@ class PaperVenue(ExchangeAdapter):
         self._leverage[symbol] = leverage
 
     async def get_open_orders(self, symbol: str | None = None) -> list[OrderState]:
-        return []  # market IOC orders never rest
+        self._need_connection()
+        return [
+            self._orders[cid]
+            for cid in self._resting
+            if cid in self._orders
+            and self._orders[cid].status is OrderStatus.NEW
+            and (symbol is None or self._orders[cid].symbol == symbol)
+        ]
 
     async def get_order(self, order_id: str | None = None, client_order_id: str | None = None) -> OrderState:
         self._need_connection()
@@ -341,9 +362,192 @@ class PaperVenue(ExchangeAdapter):
             raise ExchangeRequestError(f"{self.name}: request timed out")
         return order
 
+    async def place_passive_order(
+        self,
+        symbol: str,
+        side: Side,
+        quantity: Decimal,
+        *,
+        client_order_id: str,
+        limit_price: Decimal,
+        reduce_only: bool = False,
+        adverse_selection_bps: Decimal = D(0),
+    ) -> OrderState:
+        """Place a simulated post-only passive limit order.
+
+        Crosses against the current book are canceled immediately (0 fill, 0 fee). Non-crossing orders rest in
+        `OrderStatus.NEW` until `poll_passive_order` sees opposite-side liquidity at or through the
+        limit (or a same-side touch in scripted tests) or `cancel_order` cancels them.
+        """
+        self._need_connection()
+        existing = self._orders.get(client_order_id)
+        if existing is not None:
+            return existing  # idempotent: never place or fill the same client order twice
+
+        m = self.model
+        if m.timeout_before_fill_next > 0:
+            m.timeout_before_fill_next -= 1
+            raise ExchangeRequestError(f"{self.name}: request timed out")
+        if m.reject_next > 0:
+            m.reject_next -= 1
+            self._orders[client_order_id] = self._state(symbol, client_order_id, side, quantity, D(0), None,
+                                                        D(0), reduce_only, OrderStatus.REJECTED)
+            raise PaperRejected(f"{self.name}: order rejected")
+
+        if limit_price <= 0:
+            raise PaperRejected(f"{self.name}: limit_price must be positive")
+        if adverse_selection_bps < 0:
+            raise ValueError("adverse_selection_bps must be nonnegative")
+        if not reduce_only and not self.entry_permitted():
+            raise PaperRejected(f"{self.name}: new exposure paused before order")
+
+        pos = self._positions.get(symbol, _Position())
+        if reduce_only:
+            closing = (side is Side.SELL and pos.quantity > 0) or (side is Side.BUY and pos.quantity < 0)
+            if not closing:
+                self._orders[client_order_id] = self._state(symbol, client_order_id, side, quantity, D(0), None,
+                                                            D(0), True, OrderStatus.REJECTED)
+                raise PaperRejected(f"{self.name}: reduce-only order would open exposure")
+            quantity = min(quantity, abs(pos.quantity))
+
+        quote = self._entry_quote
+        meta = (quote[0] if quote is not None and quote[0].symbol == symbol else
+                next((i for i in await self._src.list_instruments() if i.symbol == symbol), None))
+        if meta is not None and meta.qty_step > 0 and quantity > 0:
+            quantity = (quantity // meta.qty_step) * meta.qty_step
+        if quantity <= 0:
+            canceled = self._state(symbol, client_order_id, side, D(0), D(0), None, D(0), reduce_only,
+                                   OrderStatus.CANCELED)
+            self._orders[client_order_id] = canceled
+            return canceled
+
+        book = await self.get_order_book(symbol)
+        if book.best_bid is None and book.best_ask is None:
+            raise ExchangeRequestError(f"{self.name}: empty order book for {symbol}")
+
+        crosses = (
+            (side is Side.BUY and book.best_ask is not None and limit_price >= book.best_ask)
+            or (side is Side.SELL and book.best_bid is not None and limit_price <= book.best_bid)
+        )
+        if crosses:
+            canceled = self._state(symbol, client_order_id, side, quantity, D(0), None, D(0), reduce_only,
+                                   OrderStatus.CANCELED)
+            self._orders[client_order_id] = canceled
+            return canceled
+
+        if book.best_bid is not None and book.best_ask is not None:
+            mid = (book.best_bid + book.best_ask) / 2
+        else:
+            mid = self._marks.get(symbol) or book.best_bid or book.best_ask or limit_price
+
+        order = self._state(symbol, client_order_id, side, quantity, D(0), None, D(0), reduce_only, OrderStatus.NEW)
+        self._orders[client_order_id] = order
+        self._resting[client_order_id] = _RestingOrder(
+            client_order_id=client_order_id,
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            limit_price=limit_price,
+            reduce_only=reduce_only,
+            adverse_selection_bps=adverse_selection_bps,
+            reference_price=mid,
+        )
+        return order
+
+    async def poll_passive_order(self, client_order_id: str) -> OrderState:
+        """Re-check a resting passive order against a fresh order book."""
+        self._need_connection()
+        order = self._orders.get(client_order_id)
+        if order is None:
+            raise OrderNotFound(f"{self.name}: unknown order")
+        resting = self._resting.get(client_order_id)
+        if resting is None or order.status is not OrderStatus.NEW:
+            return order
+
+        book = await self.get_order_book(resting.symbol)
+        m = self.model
+        # A same-side quote moving away may just be a cancellation. Only count volume that
+        # we can actually see at an eligible price on the opposite side of the book.
+        if resting.side is Side.BUY:
+            opposite, same_side = book.asks, book.bids
+            eligible = (level for level in opposite if level.price <= resting.limit_price)
+            touched = book.best_bid is not None and book.best_bid <= resting.limit_price
+        else:
+            opposite, same_side = book.bids, book.asks
+            eligible = (level for level in opposite if level.price >= resting.limit_price)
+            touched = book.best_ask is not None and book.best_ask >= resting.limit_price
+        visible = sum((level.quantity for level in eligible), D(0))
+        if visible == 0 and m.maker_fill_on_touch and touched:
+            visible = sum((level.quantity for level in (opposite or same_side)), D(0))
+        if visible <= 0:
+            return self._orders[client_order_id]
+
+        quote = self._entry_quote
+        meta = (quote[0] if quote is not None and quote[0].symbol == resting.symbol else
+                next((i for i in await self._src.list_instruments() if i.symbol == resting.symbol), None))
+        if self._resting.get(client_order_id) is not resting:
+            return self._orders[client_order_id]  # canceled or filled during a market data request
+
+        if not resting.reduce_only and not self.entry_permitted():
+            canceled = self._state(resting.symbol, client_order_id, resting.side, resting.quantity,
+                                   D(0), None, D(0), False, OrderStatus.CANCELED)
+            self._orders[client_order_id] = canceled
+            self._resting.pop(client_order_id, None)
+            raise PaperRejected(f"{self.name}: new exposure paused before fill")
+
+        target = resting.quantity * m.fill_ratio
+        if resting.reduce_only:
+            pos = self._positions.get(resting.symbol, _Position())
+            closing = (resting.side is Side.SELL and pos.quantity > 0) or (resting.side is Side.BUY and pos.quantity < 0)
+            if not closing:
+                canceled = self._state(resting.symbol, client_order_id, resting.side, resting.quantity,
+                                       D(0), None, D(0), True, OrderStatus.CANCELED)
+                self._orders[client_order_id] = canceled
+                self._resting.pop(client_order_id, None)
+                return canceled
+            target = min(target, abs(pos.quantity))
+
+        filled = min(target, visible * m.liquidity_fraction)
+        if meta is not None and meta.qty_step > 0 and filled > 0:
+            filled = (filled // meta.qty_step) * meta.qty_step
+        if filled <= 0:
+            return order
+
+        haircut = resting.adverse_selection_bps / D(10_000)
+        fill_price = (
+            resting.limit_price * (D(1) + haircut)
+            if resting.side is Side.BUY
+            else resting.limit_price * (D(1) - haircut)
+        )
+        if fill_price <= 0:
+            raise ValueError(f"{self.name}: adverse selection haircut produced non-positive fill price")
+        fee = filled * fill_price * self._maker
+        self._apply_fill(resting.symbol, resting.side, filled, fill_price, fee)
+        self.fills.append(PaperFill(client_order_id, resting.symbol, resting.side, filled, fill_price, fee,
+                                    self._clock.now(), resting.reference_price))
+        status = OrderStatus.FILLED if filled >= resting.quantity else OrderStatus.PARTIALLY_FILLED
+        filled_order = self._state(resting.symbol, client_order_id, resting.side, resting.quantity,
+                                   filled, fill_price, fee, resting.reduce_only, status)
+        self._orders[client_order_id] = filled_order
+        self._resting.pop(client_order_id, None)
+
+        if m.timeout_after_fill_next > 0:
+            m.timeout_after_fill_next -= 1
+            raise ExchangeRequestError(f"{self.name}: request timed out")
+        return filled_order
+
     async def cancel_order(self, symbol: str, *, order_id: str | None = None,
                            client_order_id: str | None = None) -> OrderState:
-        return await self.get_order(order_id, client_order_id)  # IOC orders are already final
+        order = await self.get_order(order_id, client_order_id)
+        cid = order.client_order_id
+        if cid in self._resting or order.status is OrderStatus.NEW:
+            self._resting.pop(cid, None)
+            canceled = self._state(order.symbol, cid, order.side, order.requested_quantity,
+                                   order.filled_quantity, order.average_fill_price, order.fee_paid_usd,
+                                   order.reduce_only, OrderStatus.CANCELED)
+            self._orders[cid] = canceled
+            return canceled
+        return order  # IOC / already final orders are unchanged
 
     def _state(self, symbol, cid, side, qty, filled, avg, fee, reduce_only, status) -> OrderState:
         return OrderState(venue=self.name, symbol=symbol, order_id=f"paper-{cid}", client_order_id=cid, side=side,
@@ -403,6 +607,18 @@ class PaperVenue(ExchangeAdapter):
             "leverage": {s: str(v) for s, v in self._leverage.items()},
             "marks": {s: str(v) for s, v in self._marks.items()},
             "orders": {k: o.model_dump(mode="json") for k, o in self._orders.items()},
+            "resting": {
+                k: {
+                    "symbol": r.symbol,
+                    "side": r.side.value,
+                    "q": str(r.quantity),
+                    "limit": str(r.limit_price),
+                    "ro": r.reduce_only,
+                    "adv_bps": str(r.adverse_selection_bps),
+                    "ref": str(r.reference_price),
+                }
+                for k, r in self._resting.items()
+            },
             "fills": [{"cid": f.client_order_id, "symbol": f.symbol, "side": f.side.value, "q": str(f.quantity),
                        "p": str(f.price), "fee": str(f.fee), "t": f.time.isoformat(),
                        "ref": str(f.reference_price)} for f in self.fills],
@@ -416,6 +632,19 @@ class PaperVenue(ExchangeAdapter):
         self._leverage = {s: D(v) for s, v in data["leverage"].items()}
         self._marks = {s: D(v) for s, v in data["marks"].items()}
         self._orders = {k: OrderState.model_validate(v) for k, v in data["orders"].items()}
+        self._resting = {
+            k: _RestingOrder(
+                client_order_id=k,
+                symbol=v["symbol"],
+                side=Side(v["side"]),
+                quantity=D(v["q"]),
+                limit_price=D(v["limit"]),
+                reduce_only=bool(v["ro"]),
+                adverse_selection_bps=D(v["adv_bps"]),
+                reference_price=D(v["ref"]),
+            )
+            for k, v in data.get("resting", {}).items()
+        }
         self.fills = [PaperFill(f["cid"], f["symbol"], Side(f["side"]), D(f["q"]), D(f["p"]), D(f["fee"]),
                                 datetime.fromisoformat(f["t"]), D(f["ref"])) for f in data["fills"]]
         self.funding_payments = [FundingPayment(datetime.fromisoformat(p["t"]), p["symbol"], D(p["rate"]),

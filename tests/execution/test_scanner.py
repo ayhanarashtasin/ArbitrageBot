@@ -312,3 +312,72 @@ def test_a_deliberate_refusal_to_open_is_logged_as_info_and_a_real_failure_as_a_
         r.scan()
     records = [x for x in caplog.records if "could not open trade" in x.getMessage()]
     assert records and all(x.levelno == level for x in records)
+
+
+def test_scanner_wires_paper_maker_fees_and_vol_max_missing_1m_candles():
+    # 1. paper_fee_fractions -> LegData.maker_fee (including hyperliquid:xyz 4.5 / 1.5 bps).
+    r = Rig(params_kw=dict(paper_execution_mode="hybrid_maker", paper_maker_adverse_selection_bps=D("1.5")))
+    r.src["L"].name = "binance_usdt_m"
+    r.src["S"].name = "hyperliquid:xyz"
+    rep = r.scan()
+    assert rep.opened == ["arb0001"]
+    t = r.repo.get_trade("arb0001")
+    m = t.context["decision"]["metrics"]
+    assert m["execution_mode"] == "hybrid_maker"
+    assert D(m["long_taker_fee"]) == D("0.0005") and D(m["long_maker_fee"]) == D("0.0002")
+    assert D(m["short_taker_fee"]) == D("0.00045") and D(m["short_maker_fee"]) == D("0.00015")
+
+    # 2. vol_max_missing_1m_candles forwarded to low_vol_score: 1 missing historical candle waits at 0, enters at 1.
+    def inject_one_missing(src):
+        orig = src.get_candles
+        async def gapped(symbol, timeframe="1m", limit=200):
+            cs = await orig(symbol, timeframe, limit)
+            return cs[:100] + cs[101:] if timeframe == "1m" and len(cs) > 200 else cs
+        src.get_candles = gapped
+
+    r0 = Rig(params_kw=dict(vol_max_missing_1m_candles=0))
+    inject_one_missing(r0.src["L"])
+    assert r0.scan().outcomes == {"WAIT": 1}
+
+    r1 = Rig(params_kw=dict(vol_max_missing_1m_candles=1))
+    inject_one_missing(r1.src["L"])
+    assert r1.scan().opened == ["arb0001"]
+
+
+def test_scanner_postgres_passes_skip_assets_and_active_skip_pairs_to_screen_summary(monkeypatch):
+    from app.providers.zerodelta.models import SummaryBatch, SummaryMarket
+    captured = {}
+    orig_screen = __import__("app.workers.scanner", fromlist=["screen_summary"]).screen_summary
+
+    def spy_screen(*args, **kwargs):
+        captured["skip_assets"] = kwargs.get("skip_assets")
+        captured["skip_pairs"] = kwargs.get("skip_pairs")
+        return orig_screen(*args, **kwargs)
+
+    monkeypatch.setattr("app.workers.scanner.screen_summary", spy_screen)
+
+    r = Rig()
+    # Open a trade on BTC so BTC is busy.
+    assert r.scan("BTC").opened == ["arb0001"]
+    # Switch scanner to postgres mode with earnings block on TSLA, one active parked pair, and one expired parked pair.
+    r.scanner.zd_settings = ZeroDeltaSettings(
+        _env_file=None, source="postgres", database_url="postgresql://t:t@localhost/t",
+        db_volume_unit="millions", db_funding_unit="fraction", db_interval_unit="hours",
+        db_timestamp_unit="milliseconds", db_funding_kind="settled", db_datetime_utc=True,
+    )
+    r.scanner._earnings_block = {"TSLA": "earnings tomorrow"}
+    r.scanner._parked = {
+        ("ONE", "Binance USDT", "OKX"): (r.clock.now() + timedelta(hours=12), "legs_track_same_underlying"),
+        ("OLD", "Binance USDT", "OKX"): (r.clock.now() - timedelta(minutes=1), "expired"),
+    }
+
+    class FakePgZD:
+        async def refresh_summary(self):
+            return SummaryBatch(id="b1", as_of=r.clock.now(), fetched_at=r.clock.now(), markets=(
+                SummaryMarket(coin="ETH", exchange="l", venue_name="L", avg_volume_usd=D(10_000_000), avg_apr_7d=D(0)),
+            ))
+
+    r.scanner.zd = FakePgZD()
+    run(r.scanner.scan_all(["ALL"]))
+    assert captured["skip_assets"] == {"BTC", "TSLA"}
+    assert captured["skip_pairs"] == {("ONE", "Binance USDT", "OKX")}

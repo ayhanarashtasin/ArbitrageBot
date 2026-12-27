@@ -35,4 +35,10 @@ ENTRY_CHECK_MESSAGES = {
     "consecutive_loss_limit": "Consecutive loss limit reached; operator acknowledgement required",
     "loss_reentry_cooldown": "Waiting after a loss on this asset",
     "entry_loss_evidence_unavailable": "Cannot verify entry loss limits",
+    "positive_edge_ratio": "7-day positive funding ratio below minimum",
+    "median_7d_apr_min": "7-day median funding APR below minimum",
+    "funding_intervals_match": "Long and short funding intervals do not match",
+    "round_trip_crossing_spread": "Round-trip bid-ask crossing spread too wide",
+    "entry_mid_basis": "Entry mid-price basis too adverse",
+    "entry_settlement_window": "Waiting for a better funding settlement window",
 }

@@ -190,6 +190,38 @@ def _plain(value: Decimal) -> str:
         return str(value)
 
 
+SETTLEMENT_JITTER_TOLERANCE = timedelta(seconds=5)
+
+
+def _next_positive_settlement(obs: Observation, now: datetime) -> datetime | None:
+    """Earliest future settlement timestamp in `obs.funding` with strictly positive net cashflow.
+
+    Timestamps within 5 s of each other are combined into one settlement event so millisecond
+    reporting jitter between venues never splits a shared boundary into separate cashflows.
+    """
+    now_utc = as_utc(now)
+    events: list[tuple[datetime, Decimal]] = []
+    for role, sign in (("short", D(1)), ("long", D(-1))):
+        info = obs.funding.get(role)
+        if info is None or info.next_funding_time is None:
+            continue
+        t = as_utc(info.next_funding_time)
+        if t > now_utc:
+            events.append((t, sign * info.funding_rate))
+    if not events:
+        return None
+    events.sort(key=lambda item: item[0])
+    grouped: list[tuple[datetime, Decimal]] = []
+    for t, cf in events:
+        if grouped and (t - grouped[-1][0]) <= SETTLEMENT_JITTER_TOLERANCE:
+            prev_t, prev_cf = grouped[-1]
+            grouped[-1] = (prev_t, prev_cf + cf)
+        else:
+            grouped.append((t, cf))
+    positive = [t for t, net in grouped if net > 0]
+    return min(positive) if positive else None
+
+
 # Restart recovery. A venue that does not answer while a trade is rebuilt is retried after these pauses (3 attempts),
 # then again every RECOVERY_RETRY_EVERY; the trade is not sent to MANUAL_INTERVENTION_REQUIRED for a dropped connection.
 RECOVERY_RETRY_PAUSES = (1.0, 3.0)
@@ -222,6 +254,60 @@ class TradeEngine:
         flag = self.repo.get_kv("block_new_trades")
         return flag.get("reason") if flag else self.entry_block
 
+    def clear_block_new_trades(self, actor: str, reason: str) -> dict[str, Any]:
+        """Clear the persistent `block_new_trades` flag once no manual intervention or recovery issues remain.
+
+        Runs in one non-buffered database transaction so a failed clear is never buffered to apply later.
+        """
+        from sqlalchemy import select
+        from app.persistence.models import AuditLog, KeyValue
+
+        if self.recovery_issues:
+            issues = ", ".join(f"{tid}: {msg}" for tid, msg in sorted(self.recovery_issues.items()))
+            raise RuntimeError(f"cannot clear block_new_trades while recovery issues remain: {issues}")
+        manual_active = sorted(tid for tid, a in self.active.items()
+                               if self.state_of(a) is S.MANUAL_INTERVENTION_REQUIRED)
+        if manual_active:
+            raise RuntimeError(
+                f"cannot clear block_new_trades while trades require manual intervention: {', '.join(manual_active)}"
+            )
+        now = self.clock.now()
+        previous_reason: str | None = None
+        was_blocked = False
+        with self.repo.session() as session:
+            manual_rows = list(session.scalars(
+                select(Trade.id).where(Trade.state == S.MANUAL_INTERVENTION_REQUIRED.value)
+            ))
+            if manual_rows:
+                raise RuntimeError(
+                    "cannot clear block_new_trades while trades require manual intervention: "
+                    + ", ".join(sorted(manual_rows))
+                )
+            row = session.get(KeyValue, "block_new_trades")
+            if row is not None:
+                was_blocked = True
+                previous_reason = (row.value or {}).get("reason") if isinstance(row.value, dict) else str(row.value)
+                session.delete(row)
+            session.add(AuditLog(
+                kind="clear_block_new_trades",
+                data={
+                    "at": now.isoformat(),
+                    "actor": actor,
+                    "reason": reason,
+                    "was_blocked": was_blocked,
+                    "previous_reason": previous_reason,
+                },
+                recorded_at=now,
+            ))
+        self.repo._kv_cache.pop("block_new_trades", None)
+        return {
+            "cleared": True,
+            "was_blocked": was_blocked,
+            "previous_reason": previous_reason,
+            "new_trades_blocked": self.blocked(),
+            "cleared_at": now.isoformat(),
+        }
+
     def admission_block(self, asset: str, *, shadow: bool = False) -> str | None:
         if not admission_configured(self.params):
             return None
@@ -232,7 +318,8 @@ class TradeEngine:
             # runs before each due entry slice and each new trade.
             # The operator's manual trades are not the strategy's results: they never trip its loss guards.
             closed = [SimpleNamespace(id=o["id"], asset=o["asset"], run_mode=o["run_mode"], state=o["state"],
-                                      closed_at=o["closed_at"], context={"shadow": o["shadow"]},
+                                      opened_at=o.get("opened_at"), closed_at=o["closed_at"],
+                                      context={"shadow": o["shadow"]},
                                       pnl=None if o["total_realized_pnl"] is None
                                       else {"total_realized_pnl": o["total_realized_pnl"]})
                       for o in self.repo.closed_trade_outcomes(self.params.run_mode) if not o["manual"]]
@@ -263,6 +350,17 @@ class TradeEngine:
             if used + target > p.max_notional_per_venue_usd:
                 return False, "max_notional_per_venue_usd"
         return True, ""
+
+    def conflicting_trade(self, asset: str, long_venue: str, short_venue: str, *, manual: bool,
+                          unfinished: list[Trade] | None = None) -> Trade | None:
+        """The unfinished trade that stops a new one, or None. The bot's own trades, its test trades and every live
+        trade: one per coin (a live venue holds one position per coin, so two routes sharing a venue would merge their
+        legs). Manual paper trades (user request 2026-11-21, project.md section 86): one per route, because every
+        paper trade has its own simulated account on each venue, so other routes of the coin never share a position."""
+        per_route = manual and self.supports_manual_paper
+        trades = self.repo.unfinished_trades() if unfinished is None else unfinished
+        return next((t for t in trades if t.asset == asset
+                     and (not per_route or (t.long_venue, t.short_venue) == (long_venue, short_venue))), None)
 
     def _require_entries_allowed(self, still_eligible: Callable[[], bool] | None) -> None:
         if not self.kill.entries_allowed:
@@ -311,7 +409,8 @@ class TradeEngine:
                           still_eligible: Callable[[], bool] | None,
                           instant: InstantPaperEntry | None = None, manual_live: bool = False) -> ActiveTrade:
         # A manual trade is the operator's decision (project.md section 84): the kill switch, the one-trade-per-coin
-        # rule and every safety check still apply, but not the strategy's loss guards or portfolio limits.
+        # rule (one per route for manual paper, section 86) and every safety check still apply, but not the strategy's
+        # loss guards or portfolio limits.
         manual = instant is not None or manual_live
         if instant is not None and manual_live:
             raise ValueError("a manual trade is either a paper batch or a live entry")
@@ -319,7 +418,8 @@ class TradeEngine:
         if shadow and self.params.run_mode != "paper":
             raise RuntimeError("shadow trades are paper-only")
         unfinished = self.repo.unfinished_trades()
-        existing = next((trade for trade in unfinished if trade.asset == pair.asset), None)
+        existing = self.conflicting_trade(pair.asset, pair.long_leg.venue_name, pair.short_leg.venue_name,
+                                          manual=manual, unfinished=unfinished)
         if existing is not None:
             raise RuntimeError(f"{pair.asset} already has an unfinished trade {existing.id}")
         if not manual and (reason := self.admission_block(pair.asset, shadow=shadow)):
@@ -426,6 +526,8 @@ class TradeEngine:
             leg.venue.set_mark(leg.meta.symbol, book_mid(book))
             if funding.next_funding_time is not None:
                 active.pending_funding[leg.role] = funding.next_funding_time, funding.funding_rate
+        if active.pending_funding:
+            self.repo.merge_context(active.id, pending_funding=self._pending_funding_snapshot(active))
         try:
             for idx, (lb, sb) in enumerate(entry.child_books):
                 if not self.kill.entries_allowed or not still_eligible():
@@ -567,6 +669,7 @@ class TradeEngine:
         13:00 funding was credited twice on AERO). A settlement at or before the last one paid is therefore ignored.
         """
         now = self.clock.now()
+        before_keys = {r: t for r, (t, _) in active.pending_funding.items()}
         for leg in active.legs:
             if isinstance(leg.venue, LiveVenue):
                 await self._collect_live_funding(active, leg)
@@ -601,6 +704,9 @@ class TradeEngine:
             if (pending is None or info.next_funding_time == pending[0]) and \
                     (last_paid is None or info.next_funding_time > last_paid):
                 active.pending_funding[leg.role] = (info.next_funding_time, info.funding_rate)
+        after_keys = {r: t for r, (t, _) in active.pending_funding.items()}
+        if after_keys != before_keys:
+            self.repo.merge_context(active.id, pending_funding=self._pending_funding_snapshot(active))
 
     async def _collect_live_funding(self, active: ActiveTrade, leg: Leg, *, force: bool = False) -> bool:
         """Real funding, deduplicated by transaction id, including delayed/out-of-order settlements."""
@@ -787,6 +893,10 @@ class TradeEngine:
         finally:
             active.step_lock.release()
 
+    @staticmethod
+    def _pending_funding_snapshot(active: ActiveTrade) -> dict[str, list[str]]:
+        return {role: [t.isoformat(), str(rate)] for role, (t, rate) in active.pending_funding.items()}
+
     async def _step(self, active: ActiveTrade) -> RiskDecision | None:
         now = self.clock.now()
         state = self.state_of(active)
@@ -812,10 +922,14 @@ class TradeEngine:
         # The edge-decay monitor also watches entries: a position whose edge has gone must stop growing. The same
         # monitor carries on once the entry ends, so the normal exit then follows from the same evidence.
         if state in (S.HEDGED_OPEN, S.ENTERING) and obs.net_funding_per_hour is not None:
-            sig = active.monitor.update(now, active.opened_at, obs.net_funding_per_hour)
+            sig = active.monitor.update(
+                now, active.opened_at, obs.net_funding_per_hour,
+                next_positive_settlement_at=_next_positive_settlement(obs, now),
+            )
             # The readings behind the average are saved every few minutes, so a restart keeps the window it had.
             if active.edge_saved_at is None or now - active.edge_saved_at >= EDGE_WINDOW_SAVE_EVERY:
-                self.repo.merge_context(active.id, edge_window=active.monitor.snapshot())
+                self.repo.merge_context(active.id, edge_window=active.monitor.snapshot(),
+                                        pending_funding=self._pending_funding_snapshot(active))
                 active.edge_saved_at = now
             if sig and state is S.HEDGED_OPEN:
                 normal_signal, active.exit_reason = True, sig.reason
@@ -917,7 +1031,8 @@ class TradeEngine:
         lc, sc = await asyncio.gather(long_leg.venue.get_closed_candles(long_leg.meta.symbol, "1m", need),
                                       short_leg.venue.get_closed_candles(short_leg.meta.symbol, "1m", need))
         vol = low_vol_score(lc, sc, rv_window=p.rv_window_minutes, basis_window=p.basis_vol_window_minutes,
-                            min_observations=p.vol_min_observations, now=self.clock.now())
+                            min_observations=p.vol_min_observations, now=self.clock.now(),
+                            max_missing=p.vol_max_missing_1m_candles)
         if not entry_allowed(vol, p.low_vol_max_percentile):
             return "low_vol_score" if vol.available else "volatility_score_unavailable"
         fees = await asyncio.gather(*(leg.venue.get_fee_schedule(leg.meta.symbol) for leg in active.legs))
@@ -964,16 +1079,18 @@ class TradeEngine:
         if deadline < now:
             return "expected_net_edge"
         forecast, metrics = entry_economics(active.pair,
-            LegData(long_leg.meta, lf, lb, fees[0].taker_fraction, fees[0].verified),
-            LegData(short_leg.meta, sf, sb, fees[1].taker_fraction, fees[1].verified), p,
+            LegData(long_leg.meta, lf, lb, fees[0].taker_fraction, fees[0].verified, maker_fee=fees[0].maker_fraction),
+            LegData(short_leg.meta, sf, sb, fees[1].taker_fraction, fees[1].verified, maker_fee=fees[1].maker_fraction), p,
             now=now, entries=((now, quantity),), exit_start=deadline)
         # A separate audit entry, not a mutation of the admission forecast or historical P&L.
         self.repo.merge_context(active.id, last_slice_economics={"slice": active.entry_done,
                                 "at": self.clock.now().isoformat(), "metrics": metrics})
         if not forecast.available:
             return "profit_forecast_unavailable"
+        surcharge = p.asymmetric_interval_edge_surcharge_bps if lf.interval_hours != sf.interval_hours else D(0)
+        required_net_edge_bps = p.min_expected_net_edge_bps + surcharge
         if not active.shadow and (forecast.notional <= 0 or forecast.net <= 0
-                                  or forecast.net_bps < p.min_expected_net_edge_bps):
+                                  or forecast.net_bps < required_net_edge_bps):
             return "expected_net_edge"
         return None
 
@@ -1014,46 +1131,47 @@ class TradeEngine:
                 await self.notifier.alert("entry_paused", f"entry guard waits: {reason}", trade_id=active.id)
             active.gate_wait = reason
             return
+        if not active.manual and active.gate_next_check is not None and now < active.gate_next_check:
+            return  # waiting: re-check on the watch cadence, not every cycle
+        prev_wait = active.gate_wait
         if self.params.entry_slice_gates and obs is not None and not active.manual:
-            if active.gate_next_check is not None and now < active.gate_next_check:
-                return  # waiting: re-check on the 1-minute cadence, not every cycle
             try:
                 wait = await self._slice_gates(active, obs, planned)
             except (ExchangeError, ValueError) as exc:  # the slice waits; the trade never goes to ERROR over data
                 wait = f"gate_data_unavailable: {type(exc).__name__}"  # short: a repeat must compare equal
-                if active.gate_wait != wait:  # the detail once per wait, so the log shows which venue and why
+                if prev_wait != wait:  # the detail once per wait, so the log shows which venue and why
                     log.info("trade %s slice %s: entry gate data unavailable: %s", active.id, idx, exc)
             if wait is not None:
-                if active.gate_wait != wait:
+                if prev_wait != wait:
                     self.repo.audit("entry_slice_waiting", {"slice": idx, "reason": wait}, active.id)
                     await self.notifier.alert("entry_paused", f"slice {idx} waits: {wait}", trade_id=active.id)
                 active.gate_wait = wait
-                active.gate_next_check = now + timedelta(seconds=self.params.watch_interval_seconds)
+                active.gate_next_check = self.clock.now() + timedelta(seconds=self.params.watch_interval_seconds)
                 return
-            was_waiting = active.gate_wait is not None
-            if was_waiting:
-                self.repo.audit("entry_slice_resumed", {"slice": idx, "after": active.gate_wait}, active.id)
-            active.gate_wait = active.gate_next_check = None
-            late = now - scheduled
-            if was_waiting and late > timedelta(seconds=self.params.watch_interval_seconds):
-                active.entry_delay += late
-                self.repo.merge_context(active.id, entry_delay_s=active.entry_delay.total_seconds())
         if not self.kill.entries_allowed:
             return  # a pause/flatten may have arrived while the gate was awaiting market data
         try:
             res = await active.executor.entry_slice(idx, planned, quantity=plan.qty_for(idx),
                                                     enforce_slippage=not active.manual)
         except SliceTooSmall:
+            if prev_wait is not None:
+                self.repo.audit("entry_slice_resumed", {"slice": idx, "after": prev_wait}, active.id)
+                late = self.clock.now() - scheduled
+                if late > timedelta(seconds=self.params.watch_interval_seconds):
+                    active.entry_delay += late
+                    self.repo.merge_context(active.id, entry_delay_s=active.entry_delay.total_seconds())
+            active.gate_wait = active.gate_next_check = None
             self.repo.record_slice(active.id, "entry", idx, planned, "SKIPPED_TOO_SMALL")
             active.entry_done += 1
             return
-        except SliceRefused as exc:  # the latest books break the slippage limit: wait like any other slice gate
-            wait = "slippage_at_submission"
-            if active.gate_wait != wait:
+        except SliceRefused as exc:  # pre-trade slippage refusal or passive maker timeout: wait and retry slice
+            wait = ("passive_maker_timeout" if "passive_maker_timeout" in str(exc)
+                    else "slippage_at_submission")
+            if prev_wait != wait:
                 self.repo.audit("entry_slice_waiting", {"slice": idx, "reason": wait, "detail": str(exc)}, active.id)
                 await self.notifier.alert("entry_paused", f"slice {idx} waits: {exc}", trade_id=active.id)
             active.gate_wait = wait
-            active.gate_next_check = now + timedelta(seconds=self.params.watch_interval_seconds)
+            active.gate_next_check = self.clock.now() + timedelta(seconds=self.params.watch_interval_seconds)
             return
         except ExchangeError as exc:
             await self.notifier.alert("stale_direct_data", f"slice {idx} not sent: {exc}", severity="warning",
@@ -1061,6 +1179,14 @@ class TradeEngine:
             return  # not counted: it will be retried on the next cycle
         if res.long.status == res.short.status == "SKIPPED":
             return
+        done_at = self.clock.now()
+        if prev_wait is not None:
+            self.repo.audit("entry_slice_resumed", {"slice": idx, "after": prev_wait}, active.id)
+            late = done_at - scheduled
+            if late > timedelta(seconds=self.params.watch_interval_seconds):
+                active.entry_delay += late
+                self.repo.merge_context(active.id, entry_delay_s=active.entry_delay.total_seconds())
+        active.gate_wait = active.gate_next_check = None
         active.entry_done += 1
         self._record_slice(active, "entry", res, planned)
         await self._sync_orders(active)
@@ -1082,7 +1208,7 @@ class TradeEngine:
             await self.notifier.alert("delta_imbalance", f"net delta ${delta.net_usd:.2f}", severity="warning",
                                       trade_id=active.id)
             await self._heal(active, S.ENTERING, entry=True)
-        if active.entry_done >= active.entry_plan.slices and now >= active.entry_plan.end + active.entry_delay:
+        if active.entry_done >= active.entry_plan.slices and done_at >= active.entry_plan.end + active.entry_delay:
             await self._finish_entry(active)
 
     async def _finish_entry(self, active: ActiveTrade, stopped: str | None = None) -> None:
@@ -1231,7 +1357,10 @@ class TradeEngine:
                 return
             attempt_index, slices_left = plan.slices + active.cleanup_attempts, 1
         try:
-            res = await active.executor.exit_slice(attempt_index, slices_left, attempt=active.exit_generation)
+            res = await active.executor.exit_slice(
+                attempt_index, slices_left, attempt=active.exit_generation,
+                force_taker=active.exit_mode in ("controlled", "emergency", "manual"),
+            )
         except SliceTooSmall:
             active.exit_done = max(active.exit_done + 1, plan.slices) if slices_left <= 1 else active.exit_done + 1
             delta = await active.executor.delta()
@@ -1598,6 +1727,9 @@ class TradeEngine:
         self._restore_economics(active, row.context or {})
         # Trades saved before 2026-11-16 carry only `edge_below_since`: their window starts afresh after the restart.
         active.monitor.restore((row.context or {}).get("edge_window"))
+        for role, item in ((row.context or {}).get("pending_funding") or {}).items():
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                active.pending_funding[role] = (as_utc(datetime.fromisoformat(item[0])), D(str(item[1])))
         self._load_ledgers(active)
         # entry progress = slices whose orders exist; exit progress restarts safely (reduce-only)
         done = self.repo.slices(row.id, "entry")
@@ -1641,8 +1773,11 @@ class TradeEngine:
         if metrics.get("forecast_exit_start"):
             active.forecast_exit_start = as_utc(datetime.fromisoformat(metrics["forecast_exit_start"]))
         elif active.pair is not None:
-            horizon = supported_horizon_hours(active.pair.stats, self.params.expected_hold_hours,
-                                               self.params.max_hold_hours)
+            horizon = supported_horizon_hours(
+                active.pair.stats, self.params.expected_hold_hours, self.params.max_hold_hours,
+                estimator=self.params.horizon_estimator,
+                bridge_max_gap_hours=self.params.horizon_bridge_max_gap_hours,
+            )
             if horizon is not None:
                 active.forecast_exit_start = active.opened_at + timedelta(seconds=float(horizon * 3600))
 

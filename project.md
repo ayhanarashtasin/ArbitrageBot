@@ -2771,7 +2771,8 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   Reserve part of the existing PostgreSQL screening budget for alternate executable routes; do not raise the
   history-query budget or admit assessment-only markets to the entry list.
 - Keep the existing highlight count, one-pair-per-coin display setting, frozen research, and ranking metric. Keep
-  at most one unfinished trade per coin. Recheck waiting candidates without starting competing entries.
+  at most one unfinished trade per coin (manual paper trades: one per route, §86). Recheck waiting candidates
+  without starting competing entries.
 - Preserve all strategy gates, portfolio and risk limits, and runtime mode. Test the fallback in paper mode.
 - Show actual shortlisted routes and their latest checks in The plan, separately from replay highlights. On
   restart, rebuild the entry list from fresh discovery and recover unfinished trades from their saved instruments.
@@ -2800,7 +2801,8 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   `app/workers/scanner.py`): tradable linear perpetuals on both venues, fresh books, the same underlying on both legs
   (`MAX_LEG_PRICE_GAP_PCT`), equal quantities that the visible books can fill (one $100 child in live, the whole
   position in paper), the venues' minimum sizes and a live venue's own pre-trade check; plus the kill switch (paused
-  or flattening), a blocked bot (`block_new_trades`, live venue readiness) and one unfinished trade per coin.
+  or flattening), a blocked bot (`block_new_trades`, live venue readiness) and one unfinished trade per coin
+  (per route for manual paper trades, §86).
 - Every other entry check is not enforced: profit and net edge, funding sign and median, the spread rule, volatility,
   history coverage, Zero Delta freshness and agreement, earnings, the loss guards, the portfolio limits, the slippage
   limit (user choice 2026-11-19) and the depth multiplier. Failed checks are saved with the trade
@@ -2832,7 +2834,7 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   Bybit/Binance): it lists every route of the coin in the current Market as buttons naming the mode and both venues,
   with the size per leg. The tap is the instruction. Buttons work once and expire after 2 minutes; the route is found
   again in the current Market by its venues (never by rank or snapshot id), and if it is gone nothing is opened.
-  The trade then follows §84.
+  The trade then follows §84. In paper, routes of the coin that already have an open trade are not offered (§86).
 - Real-money commands (`/open live`, `/resume`) also need `TELEGRAM_LIVE_COMMANDS_ENABLED=true`, on top of the live
   gate (§58). `/pause`, `/close` and `/flatten` reduce risk and are always available.
 - `/close [TRADE_ID]` lists the open trades as buttons. The tap starts a manual exit: the normal paired reduce-only
@@ -2842,3 +2844,63 @@ The locked strategy requirements above remain unchanged; no live enablement, pro
   `/resume` also clears a latched flatten. These are recorded with the actor `telegram:<user id>` (§50).
 - Read-only: `/help`, `/status`, `/pairs [COIN]`, `/trades`. The "/" menu is set for the operator's chat only.
 - Save Telegram as the operator action's source, not as a separate execution or risk policy.
+
+---
+
+# 86. USER-REQUESTED SEVERAL ROUTES PER COIN FOR MANUAL PAPER TRADES (2026-11-21)
+
+- The user asked to open "any variation" of one coin in paper mode: with INIT Long Bybit / Short Binance open, also
+  open INIT Long Binance / Short OKX (paper only, user choice 2026-11-21).
+- Manual paper trades (Telegram `/open paper COIN`, Market's Open Trade) allow one unfinished trade per route (coin,
+  long venue, short venue) instead of one per coin. Every paper trade has its own simulated account on each venue
+  (`paper_key` = trade id and leg), so trades on different routes of a coin never share a position, margin or equity;
+  each keeps its own fees, funding, P&L, exits and restart recovery. The exact same route cannot be opened twice while
+  a trade on it is unfinished.
+- `/open paper COIN` offers only the coin's routes that have no open trade and names the coin's open trades. Market
+  shows Open Trade on every route without an unfinished trade of its own.
+- Unchanged: one unfinished trade per coin for every live trade, manual or automatic (a real venue holds one position
+  per coin, so two routes sharing a venue would merge or cancel their legs and break reconciliation and exits), and
+  for the bot's own trades and test trades (§82): the bot enters no coin that has any unfinished trade, manual or not.
+  Manual trades still skip the money limits (§84); each extra route adds the configured size per leg.
+
+---
+
+# 87. PAPER-MODE PROFITABILITY AMENDMENTS (2026-11-30)
+
+- Operator-approved paper-mode profitability and execution-realism upgrades, keeping every live-mode safety lock intact
+  (no new fields are added to `REQUIRED_BEFORE_LIVE`, and defaults preserve existing strict behavior unless explicitly
+  enabled):
+- **Paper-only entry TWAP duration (`TWAP_ENTRY_DURATION_MINUTES`)**: remains strictly locked at 360 minutes (6 hours)
+  in `live` mode (`ValueError` if changed). In non-live modes (`paper` / `testnet`), it defaults to 360 (provenance
+  `"locked"`) and may be configured within `1..360` minutes (provenance `"explicit"` when `< 360`). `MAX_ENTRY_HOURS`
+  must remain at least the configured `TWAP_ENTRY_DURATION_MINUTES`.
+- **Paper passive maker / hybrid execution (`PAPER_EXECUTION_MODE`)**: supports `"taker"` (default), `"hybrid_maker"`,
+  and `"maker"` in paper mode, with `PAPER_MAKER_TIMEOUT_SECONDS` (`1..120`, default 20), `PAPER_MAKER_POLL_SECONDS`
+  (`0.1..10`, default 1), and `PAPER_MAKER_ADVERSE_SELECTION_BPS` (`0..50`, default 1.5) charging conservative adverse
+  selection on maker fills; the simulator requires visible opposite-side liquidity at or through the limit and
+  caps fills to that quantity. The entry forecast budgets for either leg needing a taker hedge, and the exit forecast
+  allows for a two-leg taker fallback at the quoted prices. Controlled/emergency/manual exits and delta hedges always
+  use immediate taker execution. `live` mode refuses any `PAPER_EXECUTION_MODE != "taker"` with `LiveGateError`.
+- **Trade.xyz (`hyperliquid:xyz`) paper fee schedule**: explicitly maps `"hyperliquid:xyz"` to Hyperliquid's unverified
+  paper assumptions (`4.5 bps` taker / `1.5 bps` maker) via `paper_fee_bps` / `paper_fee_fractions` instead of falling
+  back to the generic `6 / 2 bps` default.
+- **Paper-only gap-tolerant horizon estimator (`HORIZON_ESTIMATOR`)**: defaults to `"strict_median"`. In paper mode,
+  `"gap_tolerant"` may bridge short non-positive/missing gaps up to `HORIZON_BRIDGE_MAX_GAP_HOURS` (`0..12`, default 2)
+  without counting gap hours as earning. `live` mode refuses `HORIZON_ESTIMATOR != "strict_median"` with
+  `LiveGateError`.
+- **Paper-only 1-minute volatility candle gap tolerance (`VOL_MAX_MISSING_1M_CANDLES`)**: defaults to `0` (strict, no
+  missing candles). In paper mode, may be raised up to `60` without interpolation or forward-filling (rolling windows
+  stay within contiguous segments and the trailing window remains gap-free). `live` mode refuses
+  `VOL_MAX_MISSING_1M_CANDLES > 0` with `LiveGateError`.
+- **Optional entry quality, interval, basis, and timing filters** (all off by default so existing rules stay unchanged
+  until opted in): `MIN_POSITIVE_EDGE_RATIO` (`0..1`), `MIN_MEDIAN_7D_APR_PCT` (`>= 0`),
+  `MAX_ROUND_TRIP_CROSSING_SPREAD_BPS` (`> 0`), `MIN_ENTRY_MID_BASIS_BPS` (finite, negative allowed),
+  `REQUIRE_SAME_FUNDING_INTERVAL` (`false`), `ASYMMETRIC_INTERVAL_EDGE_SURCHARGE_BPS` (`>= 0`, default `0`),
+  `ENTRY_SETTLEMENT_BUFFER_MINUTES` (`0..30`, default `0`), and `ENTRY_MAX_HOURS_TO_FIRST_SETTLEMENT` (`> 0`).
+- **Optional fast edge-decay exit and settlement grace**: `FAST_EXIT_EDGE_FLOOR_BPS_PER_HOUR` (unset by default; when
+  set must be `<= NORMAL_EXIT_EDGE_FLOOR_BPS_PER_HOUR`), `FAST_EXIT_CONFIRM_MINUTES` (`1..1440`, default 15; must be
+  `<= NORMAL_EXIT_CONFIRM_MINUTES` when fast exit is enabled and `NORMAL_EXIT_CONFIRM_MINUTES > 0`), and
+  `EXIT_SETTLEMENT_GRACE_MINUTES` (`0..30`, default `0`) to defer only normal edge-decay exits just before a positive
+  settlement. Locked 30% controlled / 10% emergency equity exits, `MAX_HOLD_HOURS`, `ENTRY_SLICE_GATES` in live mode,
+  4x max leverage, $100 max child slice, 60th-percentile low-vol cap, and all live-gate checks remain strictly
+  enforced.

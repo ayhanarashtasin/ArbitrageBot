@@ -26,6 +26,20 @@ def test_persistence_uses_observed_run_duration_not_an_arbitrary_72_hour_annuity
     assert supported_horizon_hours(stats, D(72), 2) == 2
 
 
+def test_asynchronous_clocks_cannot_fabricate_positive_funding_when_conservative_edge_is_non_positive():
+    now = T0.replace(hour=10, minute=19)
+    lf = funding("-0.0002", interval=8, now=now).model_copy(
+        update={"next_funding_time": now.replace(hour=16, minute=0)})
+    sf = funding("0.0005", interval=1, now=now).model_copy(
+        update={"next_funding_time": now.replace(hour=11, minute=0)})
+    result = forecast(now=now, entries=((now, D(1)),), exit_start=now.replace(hour=15, minute=55),
+                      long_funding=lf, short_funding=sf, conservative_edge_per_hour=D(0))
+    assert result.available
+    assert result.funding == D(0)
+    assert result.net < 0
+    assert result.settlement_breakeven_hours is None
+
+
 def test_missing_hour_breaks_persistence_without_filling_the_gap():
     stats = compute_edge_stats([D(1)] * 4, [T0 + timedelta(hours=i) for i in (0, 1, 5, 6)])
     assert stats.longest_positive_edge_streak == 2
@@ -127,3 +141,116 @@ def test_forecast_freezes_all_four_quotes_and_does_not_mislabel_the_historical_c
     assert D(metrics["historical_positive_run_hours"]) == 168
     assert D(metrics["forecast_horizon_cap_hours"]) == 72
     assert {"long_entry", "short_entry", "long_exit", "short_exit"} <= json.loads(metrics["forecast_quotes"]).keys()
+
+
+def test_positive_run_segments_recorded_and_json_roundtrippable():
+    from app.strategy.analytics import EdgeStats
+    stats = compute_edge_stats([D(v) for v in [1, 1, 1, 0, 1, 1, 1, 1, 1]])
+    assert stats.median_positive_edge_streak_hours == 3
+    assert stats.positive_run_segments == ((0, 2), (4, 8))
+    reloaded = EdgeStats.model_validate(stats.model_dump(mode="json"))
+    assert reloaded.positive_run_segments == ((0, 2), (4, 8))
+
+    gapped = compute_edge_stats([D(1)] * 4, [T0 + timedelta(hours=i) for i in (0, 1, 5, 6)])
+    assert gapped.median_positive_edge_streak_hours == 1
+    assert gapped.positive_run_segments == ((0, 1), (5, 6))
+
+    none_pos = compute_edge_stats([D(0), D(-1), D(0)])
+    assert none_pos.positive_run_segments == ()
+    assert supported_horizon_hours(none_pos, D(72), 168, estimator="gap_tolerant") == D(0)
+
+
+def test_gap_tolerant_bridges_small_gaps_without_counting_gap_hours():
+    # 3 positive + 2 zero + 5 positive: gap=2 bridged when max_gap=2, total positive obs = 8 -> duration = 7 (not 9).
+    stats = compute_edge_stats([D(1)] * 3 + [D(0)] * 2 + [D(1)] * 5)
+    assert stats.median_positive_edge_streak_hours == 3  # strict untouched
+    assert supported_horizon_hours(stats, D(72), 168, estimator="strict_median") == 3
+    assert supported_horizon_hours(stats, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 7
+    assert supported_horizon_hours(stats, D(5), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 5
+    assert supported_horizon_hours(stats, D(72), 4, estimator="gap_tolerant", bridge_max_gap_hours=2) == 4
+    # With max_gap=1, the 2-hour gap is NOT bridged; runs are (obs=3, dur=2) and (obs=5, dur=4) -> weighted median 4.
+    assert supported_horizon_hours(stats, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=1) == 4
+
+    # Missing-hour timestamps: gap=2 hours (hours 2 and 3 absent) bridged at max_gap=2 -> 4 positive obs -> dur=3.
+    ts_gap2 = compute_edge_stats([D(1)] * 4, [T0 + timedelta(hours=i) for i in (0, 1, 4, 5)])
+    assert supported_horizon_hours(ts_gap2, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 3
+    # Gap=3 hours (hours 2, 3, 4 absent) NOT bridged at max_gap=2 -> two runs of obs=2, dur=1 -> dur=1.
+    ts_gap3 = compute_edge_stats([D(1)] * 4, [T0 + timedelta(hours=i) for i in (0, 1, 5, 6)])
+    assert supported_horizon_hours(ts_gap3, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 1
+
+
+def test_gap_tolerant_fixes_single_blip_cliff_and_rejects_flippy_pairs():
+    # Single-hour positive blips after a long 100h run crush strict_median to 0, but observation-weighted median stays 99 -> capped 72.
+    blip = compute_edge_stats([D(1)] * 100 + [D(0)] * 5 + [D(1)] + [D(0)] * 5 + [D(1)])
+    assert supported_horizon_hours(blip, D(72), 168, estimator="strict_median") == 0
+    assert supported_horizon_hours(blip, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 72
+
+    # Flippy pair (2h positive / 3h negative repeating) still gets short horizon (1h).
+    flippy = compute_edge_stats(([D(1), D(1), D(0), D(0), D(0)] * 30))
+    assert supported_horizon_hours(flippy, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 1
+
+    # Equal total weights across distinct run lengths average the two middle observations:
+    # two runs of (w=2, dur=1) + one run of (w=4, dur=3) => total weight 8, middle elements (1, 3) => 2.
+    balanced = compute_edge_stats([D(1)] * 2 + [D(0)] * 4 + [D(1)] * 2 + [D(0)] * 4 + [D(1)] * 4)
+    assert supported_horizon_hours(balanced, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=2) == 2
+
+
+def test_gap_tolerant_fails_closed_on_legacy_records_missing_segments():
+    stats = make_pair_analytics().stats
+    assert supported_horizon_hours(stats, D(72), 168, estimator="gap_tolerant") == 72  # wholly positive legacy
+    mixed = stats.model_copy(update={"positive_edge_ratio": D("0.75")})
+    assert supported_horizon_hours(mixed, D(72), 168, estimator="gap_tolerant") is None
+    # Pre-amendment record with median_positive_edge_streak_hours but lacking positive_run_segments fails closed.
+    pre_amend = compute_edge_stats([D(1)] * 10 + [D(0)] + [D(1)] * 10).model_copy(
+        update={"positive_run_segments": None}
+    )
+    assert supported_horizon_hours(pre_amend, D(72), 168, estimator="gap_tolerant") is None
+
+    with pytest.raises(ValueError, match="estimator"):
+        supported_horizon_hours(stats, D(72), 168, estimator="bogus")
+    with pytest.raises(ValueError, match="bridge_max_gap_hours"):
+        supported_horizon_hours(stats, D(72), 168, estimator="gap_tolerant", bridge_max_gap_hours=-1)
+
+
+def test_forecast_cashflows_hybrid_maker_and_maker_modes():
+    # Long book tight (bid 99.98, ask 100.02 -> mid 100, half-spread 0.02 = 2 bps);
+    # Short book wide (bid 99.90, ask 100.10 -> mid 100, half-spread 0.10 = 10 bps).
+    long_b = book([(99.98, 1000)], [(100.02, 1000)])
+    short_b = book([(99.90, 1000)], [(100.10, 1000)])
+    common = dict(
+        long_book=long_b, short_book=short_b,
+        long_fee=D("0.0005"), short_fee=D("0.00075"),
+        long_maker_fee=D("0.0002"), short_maker_fee=D("0.0002"),
+        maker_adverse_selection_bps=D("1.5"),
+    )
+    taker = forecast(**common, execution_mode="taker")
+    hybrid = forecast(**common, execution_mode="hybrid_maker")
+    maker = forecast(**common, execution_mode="maker")
+    assert taker.available and hybrid.available and maker.available
+
+    # Both passive modes can need a taker hedge at entry. The short venue is costlier to cross.
+    for passive in (hybrid, maker):
+        assert passive.entry_fees == D(100) * D("0.0002") + D("99.90") * D("0.00075")
+        assert passive.entry_friction == D("0.015") + D("0.10")
+        assert passive.exit_fees == taker.exit_fees
+        assert passive.exit_friction == taker.exit_friction
+        assert passive.costs < taker.costs
+
+    # With an unusually large haircut, both maker fills can be the costliest outcome.
+    expensive_maker = forecast(**{**common, "maker_adverse_selection_bps": D(50)}, execution_mode="maker")
+    assert expensive_maker.entry_fees == expensive_maker.exit_fees == D("0.04")
+    assert expensive_maker.entry_friction == expensive_maker.exit_friction == D(1)
+
+    # Adverse mid-basis (lm > sm) is still charged in all modes.
+    adverse_short = book([(98.90, 1000)], [(99.10, 1000)])  # sm=99 vs lm=100 -> basis = $1
+    for mode in ("taker", "hybrid_maker", "maker"):
+        res = forecast(**{**common, "short_book": adverse_short}, execution_mode=mode)
+        assert res.available and res.adverse_basis == D(1)
+
+    # Missing maker fees fall back conservatively to taker fees; invalid mode/inputs fail closed.
+    fallback = forecast(long_book=long_b, short_book=short_b, execution_mode="maker",
+                        maker_adverse_selection_bps=D("1.5"))
+    assert fallback.available and fallback.entry_fees == D("0.09995")
+    assert not forecast(execution_mode="unknown").available
+    assert not forecast(execution_mode="maker", maker_adverse_selection_bps=D("-1")).available
+    assert not forecast(execution_mode="maker", long_maker_fee=D("-0.0001")).available

@@ -77,13 +77,47 @@ def test_funding_interval_comes_from_funding_info_per_symbol():
     assert inst["ONEUSDT"].funding_interval_hours == 1
 
 
-def test_symbol_missing_from_funding_info_has_no_interval_and_no_default_is_assumed():
+def test_symbol_missing_from_funding_info_infers_standard_spacing_and_never_guesses_default():
     trimmed = [f for f in FUNDING_INFO if f["symbol"] != "BTCUSDT"]
+    # 1. list_instruments still reports None (no per-symbol history fan-out).
     handler = routes(**{"/fapi/v1/fundingInfo": trimmed})
     assert {i.symbol: i for i in run(lambda a: a.list_instruments(), handler=handler)}["BTCUSDT"] \
         .funding_interval_hours is None
-    with pytest.raises(ExchangeRequestError, match="no funding interval"):
-        run(lambda a: a.get_funding_info("BTCUSDT"), handler=handler)
+
+    # 2. get_funding_info infers exact standard interval from /fapi/v1/fundingRate (cached until reload).
+    h = Harness()
+    async def fetch_twice_then_reload(a):
+        f1 = await a.get_funding_info("BTCUSDT")
+        f2 = await a.get_funding_info("BTCUSDT")
+        h.monotonic = 601.0  # past 10m instrument TTL: cache clears and re-infers
+        f3 = await a.get_funding_info("BTCUSDT")
+        return f1, f2, f3
+    f1, f2, f3 = run(fetch_twice_then_reload, h, handler=handler)
+    assert f1.interval_hours == f2.interval_hours == f3.interval_hours == Decimal(8)
+    assert h.paths().count("/fapi/v1/fundingRate") == 2  # once before reload, once after reload
+
+    # 3. Non-8h standard spacing (e.g. 4h) is inferred accurately (proving no hardcoded 8h default).
+    base_ms = 1_790_640_000_000
+    rows_4h = [
+        {"symbol": "BTCUSDT", "fundingTime": base_ms, "fundingRate": "0.0001"},
+        {"symbol": "BTCUSDT", "fundingTime": base_ms + 4 * 3_600_000 + 2, "fundingRate": "0.0001"},
+    ]
+    f4 = run(lambda a: a.get_funding_info("BTCUSDT"),
+             handler=routes(**{"/fapi/v1/fundingInfo": trimmed, "/fapi/v1/fundingRate": rows_4h}))
+    assert f4.interval_hours == Decimal(4)
+
+    # 4. Fewer than 2 rows or non-standard spacing fails closed with "no funding interval".
+    for bad_rows in (
+        [],
+        [{"symbol": "BTCUSDT", "fundingTime": base_ms, "fundingRate": "0.0001"}],
+        [
+            {"symbol": "BTCUSDT", "fundingTime": base_ms, "fundingRate": "0.0001"},
+            {"symbol": "BTCUSDT", "fundingTime": base_ms + 3 * 3_600_000, "fundingRate": "0.0001"},
+        ],
+    ):
+        bad_handler = routes(**{"/fapi/v1/fundingInfo": trimmed, "/fapi/v1/fundingRate": bad_rows})
+        with pytest.raises(ExchangeRequestError, match="no funding interval"):
+            run(lambda a: a.get_funding_info("BTCUSDT"), handler=bad_handler)
 
 
 def test_one_malformed_instrument_is_skipped_not_fatal():

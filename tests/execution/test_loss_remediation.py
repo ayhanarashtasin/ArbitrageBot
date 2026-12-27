@@ -210,3 +210,141 @@ def test_open_trade_close_estimate_includes_fees_and_becomes_unavailable_when_bo
     r.clock.advance(seconds=41)
     money = client.get("/api/trades/arb0001").json()["money"]
     assert money["estimated_exit_costs"] is None  # never promise a close from an old book
+
+
+def test_pending_funding_survives_restart_without_dropping_or_double_paying(monkeypatch):
+    from app.persistence.models import as_utc
+    from tests.unit.helpers import funding
+    w = World()
+    settle_at = w.clock.now() + timedelta(hours=8)
+    next_time = settle_at
+
+    def custom_funding(src):
+        async def get_funding_info(symbol: str):
+            return funding(src.rate_per_hour, interval=1, venue=src.name, now=w.clock.now()).model_copy(
+                update={"symbol": symbol, "next_funding_time": next_time})
+
+        monkeypatch.setattr(src, "get_funding_info", get_funding_info)
+
+    custom_funding(w.src["L"])
+    custom_funding(w.src["S"])
+    w.src["L"].rate_per_hour = D(0)
+    w.src["S"].rate_per_hour = D("0.0005")
+    active = w.open()
+    enter_fully(w, active)
+    assert active.pending_funding["short"][0] == settle_at
+    saved = w.repo.get_trade(active.id).context.get("pending_funding")
+    assert saved and "short" in saved
+
+    # Simulate restart straddling `settle_at`: venue already rolled next_funding_time forward by 2 h.
+    restored = w.new_engine()
+    assert run(restored.recover()) == []
+    r_active = restored.active[active.id]
+    assert r_active.pending_funding["short"][0] == settle_at
+    w.clock.advance(seconds=(settle_at - w.clock.now()).total_seconds() + 5)
+    next_time = settle_at + timedelta(hours=2)
+    w.step(engine=restored)
+    short_payments = [p for p in w.repo.funding_payments(active.id) if p.venue == "S"]
+    assert len(short_payments) == 1 and as_utc(short_payments[0].timestamp) == settle_at
+    w.clock.advance(seconds=15)
+    w.step(engine=restored)
+    assert len([p for p in w.repo.funding_payments(active.id) if p.venue == "S"]) == 1
+
+
+def test_reset_loss_guards_clears_legacy_closed_trade_with_null_closed_at_via_opened_at():
+    r = Rig(params_kw={"max_consecutive_losses": 1})
+    old_open = r.clock.now() - timedelta(days=1)
+    r.repo.create_trade(
+        id="legacy_null_close", asset="BTC", run_mode="paper", long_venue="L", short_venue="S",
+        long_symbol="BTCUSDT", short_symbol="BTCUSDT", state="CLOSED", opened_at=old_open,
+        closed_at=None, target_notional_per_leg=D(500), leverage=D(4),
+        baseline_long_equity=D(125), baseline_short_equity=D(125), exit_reason="edge_decayed",
+        context={"shadow": False}, pnl={"total_realized_pnl": "-5", "funding_pnl": "0",
+        "hedge_trading_pnl": "-5", "fees": "0", "slippage_estimate": "0"},
+    )
+    outcomes = r.repo.closed_trade_outcomes("paper")
+    assert outcomes and "opened_at" in outcomes[0] and outcomes[0]["closed_at"] is None
+    assert r.engine.admission_block("BTC") == "entry_loss_evidence_unavailable"
+
+    client, _ = make(r)
+    headers = {"X-Admin-Token": TOKEN}
+    resp = client.post("/admin/reset-loss-guards", json={"actor": "operator", "reason": "cleared legacy null closed_at"},
+                       headers=headers)
+    assert resp.status_code == 200
+    assert r.engine.admission_block("BTC") is None
+
+    # A broken record opened AFTER reset_at still fails closed.
+    r.clock.advance(minutes=1)
+    r.repo.create_trade(
+        id="new_null_close", asset="BTC", run_mode="paper", long_venue="L", short_venue="S",
+        long_symbol="BTCUSDT", short_symbol="BTCUSDT", state="CLOSED", opened_at=r.clock.now(),
+        closed_at=None, target_notional_per_leg=D(500), leverage=D(4),
+        baseline_long_equity=D(125), baseline_short_equity=D(125), exit_reason="edge_decayed",
+        context={"shadow": False}, pnl={"total_realized_pnl": "-5", "funding_pnl": "0",
+        "hedge_trading_pnl": "-5", "fees": "0", "slippage_estimate": "0"},
+    )
+    assert r.engine.admission_block("BTC") == "entry_loss_evidence_unavailable"
+
+
+def test_clear_block_new_trades_enforces_auth_manual_checks_cache_eviction_and_audit(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app.persistence.models import AuditLog
+
+    r = Rig()
+    r.kill.pause("test", "keep paused")
+    r.repo.set_kv("block_new_trades", {"reason": "trade arb0009 needs manual intervention"})
+    r.repo.create_trade(
+        id="arb0009", asset="BTC", run_mode="paper", long_venue="L", short_venue="S",
+        long_symbol="BTCUSDT", short_symbol="BTCUSDT", state="MANUAL_INTERVENTION_REQUIRED",
+        opened_at=r.clock.now(), target_notional_per_leg=D(500), leverage=D(4), context={},
+    )
+    client, _ = make(r)
+    headers = {"X-Admin-Token": TOKEN}
+    body = {"actor": "operator", "reason": "verified positions flat"}
+
+    # Auth and validation checks.
+    assert client.post("/admin/clear-block-new-trades", json=body).status_code == 401
+    assert client.post("/admin/clear-block-new-trades", json={}, headers=headers).status_code == 422
+
+    # Refused while an unfinished trade is in MANUAL_INTERVENTION_REQUIRED.
+    assert client.post("/admin/clear-block-new-trades", json=body, headers=headers).status_code == 409
+    assert r.engine.blocked() == "trade arb0009 needs manual intervention"
+
+    # Mark trade closed, but leave recovery_issues non-empty -> still refused (409).
+    r.repo.update_trade("arb0009", state="CLOSED", closed_at=r.clock.now())
+    r.engine.recovery_issues["arb0009"] = "manual intervention required"
+    assert client.post("/admin/clear-block-new-trades", json=body, headers=headers).status_code == 409
+    assert r.engine.blocked() == "trade arb0009 needs manual intervention"
+
+    # DB outage during clear -> 503, non-buffered, cache preserved.
+    r.engine.recovery_issues.clear()
+    before_backlog = r.repo.backlog_size
+
+    def offline():
+        raise OperationalError("offline", {}, RuntimeError("offline"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.repo, "session", offline)
+        resp = client.post("/admin/clear-block-new-trades", json=body, headers=headers)
+    assert resp.status_code == 503 and r.repo.backlog_size == before_backlog
+    assert "block_new_trades" in r.repo._kv_cache
+
+    # Succeeds once DB is up and no manual/recovery issues remain.
+    resp = client.post("/admin/clear-block-new-trades", json=body, headers=headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["cleared"] is True and data["was_blocked"] is True
+    assert data["previous_reason"] == "trade arb0009 needs manual intervention"
+    assert data["new_trades_blocked"] is None
+    assert r.engine.blocked() is None and r.kill.pause_new_entries  # kill switch untouched
+    assert "block_new_trades" not in r.repo._kv_cache  # evicted even if DB drops later
+    with r.repo.session() as s:
+        audits = s.query(AuditLog).filter(AuditLog.kind == "clear_block_new_trades").all()
+    assert len(audits) == 1 and audits[0].data["actor"] == "operator" and audits[0].data["was_blocked"] is True
+
+    # Verify Repository.delete_kv also evicts cache and returns deleted status accurately.
+    r.repo.set_kv("temp_flag", {"k": "v"})
+    assert "temp_flag" in r.repo._kv_cache
+    assert r.repo.delete_kv("temp_flag") is True
+    assert "temp_flag" not in r.repo._kv_cache and r.repo.get_kv("temp_flag") is None
+    assert r.repo.delete_kv("temp_flag") is False

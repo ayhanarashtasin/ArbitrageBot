@@ -8,6 +8,7 @@ import asyncio
 import json
 
 from app.exchanges.registry import binding_for
+from app.market_data.volatility import MAX_1M_CANDLES
 
 
 async def check(names):
@@ -23,7 +24,7 @@ async def check(names):
             meta = await adapter.resolve_symbol("BTC", binding.quote, binding.settle)
             funding = await adapter.get_funding_info(meta.symbol)
             book = await adapter.get_order_book(meta.symbol)
-            candles = await adapter.get_candles(meta.symbol, "1m", 1500)
+            candles = await adapter.get_candles(meta.symbol, "1m", MAX_1M_CANDLES)
             print(json.dumps({"venue": name, "symbol": meta.symbol, "base_step": str(meta.qty_step),
                               "funding_hours": str(funding.interval_hours), "book_bid_levels": len(book.bids),
                               "closed_1m_candles": len(candles),

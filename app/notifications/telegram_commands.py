@@ -377,7 +377,8 @@ class TelegramCommands:
 
     def _route_line(self, n: int, row: dict, *, coin: bool = False) -> str:
         name = f"{row['asset']} " if coin else ""
-        return (f"{n}) {name}Long {row['long']} / Short {row['short']} · 7d avg {_apr(row.get('mean_apr'))} · "
+        med = f" · 7d med {_apr(row['median_apr'])}" if row.get("median_apr") is not None else ""
+        return (f"{n}) {name}Long {row['long']} / Short {row['short']} · 7d avg {_apr(row.get('mean_apr'))}{med} · "
                 f"now {_apr(row.get('now_apr'))} APR")
 
     async def _pairs(self, client, args, update_id, sent_at) -> None:
@@ -441,24 +442,29 @@ class TelegramCommands:
         if not scanner.last_market_at:
             await self._reply(client, "No Market data yet. Wait for the first scan to finish. Nothing was opened.")
             return
-        held = next((t for t in await self._open_trades() if t.asset == coin), None)
-        if held is not None:
-            await self._reply(client, f"{coin} already has an open trade {held.id} (Long {held.long_venue} / Short "
-                              f"{held.short_venue}). One trade per coin. Nothing was opened.")
+        held = [t for t in await self._open_trades() if t.asset == coin]
+        if held and mode == "live":  # paper allows one trade per route instead (project.md section 86)
+            await self._reply(client, f"{coin} already has an open trade {held[0].id} (Long {held[0].long_venue} / "
+                              f"Short {held[0].short_venue}). One live trade per coin. Nothing was opened.")
             return
+        taken = {(t.long_venue, t.short_venue) for t in held}
         rows = [r for r in scanner.last_top_pairs if r["asset"] == coin]
-        routes = [r for r in rows if r.get("entry_id")]
+        routes = [r for r in rows if r.get("entry_id") and (r["long"], r["short"]) not in taken]
+        skipped = [r for r in rows if not r.get("entry_id")]
         if not routes:
-            other = "".join(f"\n• Long {r['long']} / Short {r['short']}: not tradable in this mode" for r in rows)
+            mine = "".join(f"\n• Long {t.long_venue} / Short {t.short_venue}: already open ({t.id})" for t in held)
+            other = "".join(f"\n• Long {r['long']} / Short {r['short']}: not tradable in this mode" for r in skipped)
             await self._reply(client, f"{coin} has no route you can open now (Market "
-                              f"{_utc(scanner.last_market_at)}). Nothing was opened.{other}")
+                              f"{_utc(scanner.last_market_at)}). Nothing was opened.{mine}{other}")
             return
         word = "LIVE" if mode == "live" else "PAPER"
         money = "real money" if mode == "live" else "simulated money"
         lines = [self._route_line(i, r) for i, r in enumerate(routes, 1)]
-        skipped = [r for r in rows if not r.get("entry_id")]
         if skipped:
             lines.append("Not tradable in this mode: " + ", ".join(f"{r['long']}/{r['short']}" for r in skipped))
+        if held:
+            lines.append("Already open: " + ", ".join(f"{t.id} Long {t.long_venue} / Short {t.short_venue}"
+                                                      for t in held))
         size = _money(scanner.params.target_notional_per_leg_usd)
         text = (f"{coin}: choose a route (Market {_utc(scanner.last_market_at)}). Tapping one opens a {word} trade of "
                 f"{size} per leg right away, with {money}.\n" + "\n".join(lines))

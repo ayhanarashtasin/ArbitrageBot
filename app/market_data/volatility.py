@@ -69,18 +69,28 @@ def low_vol_score(
     basis_window: int,
     min_observations: int,
     now: datetime | None = None,
+    max_missing: int = 0,
 ) -> VolScore:
+    if max_missing < 0:
+        raise ValueError("max_missing must be non-negative")
+    one_minute = timedelta(minutes=1)
     for label, candles in (("long", long_candles), ("short", short_candles)):
         times = [c.open_time for c in candles]
         reason = None
         if any(t.tzinfo is None or t.second or t.microsecond for t in times):
             reason = "invalid one-minute candle timestamps"
-        elif any(b - a != timedelta(minutes=1) for a, b in zip(times, times[1:])):
+        elif max_missing == 0 and any(b - a != one_minute for a, b in zip(times, times[1:])):
             reason = "missing, duplicate or unordered one-minute candles"
-        elif any(not c.close.is_finite() or c.close <= 0 for c in candles):
+        elif max_missing > 0 and any(b <= a for a, b in zip(times, times[1:])):
+            reason = "duplicate or unordered one-minute candles"
+        elif max_missing > 0 and times:
+            missing = sum(int((b - a) // one_minute) - 1 for a, b in zip(times, times[1:]))
+            if missing > max_missing:
+                reason = f"too many missing one-minute candles ({missing} > {max_missing})"
+        if reason is None and any(not c.close.is_finite() or c.close <= 0 for c in candles):
             reason = "invalid candle prices"
-        elif now is not None and times:
-            last_close = times[-1] + timedelta(minutes=1)
+        elif reason is None and now is not None and times:
+            last_close = times[-1] + one_minute
             if last_close > now:
                 reason = "unclosed/future candle"
             elif now - last_close > timedelta(minutes=2):
@@ -88,15 +98,33 @@ def low_vol_score(
         if reason:
             return VolScore(False, None, None, None, 0, 0, f"{label}: {reason}")
     aligned = align_closes(long_candles, short_candles)
-    if len(aligned) < max(rv_window, basis_window) + 2:
-        return VolScore(False, None, None, None, 0, 0, "not enough aligned 1-minute candles")
+    trailing_min_bars = max(rv_window, basis_window) + 1
+    if max_missing == 0:
+        if len(aligned) < max(rv_window, basis_window) + 2:
+            return VolScore(False, None, None, None, 0, 0, "not enough aligned 1-minute candles")
+        segments = [aligned]
+    else:
+        if not aligned:
+            return VolScore(False, None, None, None, 0, 0, "not enough aligned 1-minute candles")
+        segments: list[list[tuple[datetime, Decimal, Decimal]]] = []
+        for item in aligned:
+            if not segments or item[0] - segments[-1][-1][0] != one_minute:
+                segments.append([item])
+            else:
+                segments[-1].append(item)
+        if len(segments[-1]) < trailing_min_bars:
+            msg = ("gap inside latest volatility window"
+                   if len(segments) > 1 else "not enough aligned 1-minute candles")
+            return VolScore(False, None, None, None, 0, 0, msg)
 
-    mid = [(x + y) / 2 for _, x, y in aligned]
-    rv = rolling_pstdev(log_returns(mid), rv_window)
-
-    basis = [(x - y) / ((x + y) / 2) for _, x, y in aligned]
-    basis_changes = [b - a for a, b in zip(basis, basis[1:])]
-    bv = rolling_pstdev(basis_changes, basis_window)
+    rv: list[Decimal] = []
+    bv: list[Decimal] = []
+    for seg in segments:
+        mid = [(x + y) / 2 for _, x, y in seg]
+        rv.extend(rolling_pstdev(log_returns(mid), rv_window))
+        basis = [(x - y) / ((x + y) / 2) for _, x, y in seg]
+        basis_changes = [b - a for a, b in zip(basis, basis[1:])]
+        bv.extend(rolling_pstdev(basis_changes, basis_window))
 
     if len(rv) < min_observations or len(bv) < min_observations:
         return VolScore(False, None, None, None, len(rv), len(bv),

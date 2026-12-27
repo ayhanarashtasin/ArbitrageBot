@@ -32,7 +32,7 @@ class UnknownExitPolicy(ValueError):
 
 @dataclass(frozen=True)
 class ExitSignal:
-    reason: str  # "edge_decayed" | "max_hold_reached"
+    reason: str  # "edge_decayed" | "edge_decayed_fast" | "max_hold_reached"
 
 
 def _minute(t: datetime) -> datetime:
@@ -47,10 +47,12 @@ class EdgeWindow:
     the trade, so a restart does not throw away the readings already collected.
     """
 
-    def __init__(self, window: timedelta, floor: Decimal, slack: timedelta | None = None):
+    def __init__(self, window: timedelta, floor: Decimal, slack: timedelta | None = None, *,
+                 retention: timedelta | None = None):
         self.window = window
         self.floor = floor
         self.slack = slack if slack is not None else max(timedelta(minutes=1), window / 12)
+        self.retention = max(window, retention) if retention is not None else window
         self._buckets: dict[datetime, list] = {}  # minute -> [sum of readings, number of readings]
 
     def add(self, now: datetime, value: Decimal) -> None:
@@ -60,21 +62,34 @@ class EdgeWindow:
         self._prune(now)
 
     def _prune(self, now: datetime) -> None:
-        start = _minute(now - self.window)
+        start = _minute(now - self.retention)
         for minute in [m for m in self._buckets if m < start]:
             del self._buckets[minute]
 
+    def covered_for(self, now: datetime, window: timedelta, slack: timedelta | None = None) -> bool:
+        start = _minute(now - window)
+        end = _minute(now)
+        effective_slack = slack if slack is not None else max(timedelta(minutes=1), window / 12)
+        in_window = [m for m in self._buckets if start <= m <= end]
+        return bool(in_window) and min(in_window) <= start + effective_slack
+
     def covered(self, now: datetime) -> bool:
-        return bool(self._buckets) and min(self._buckets) <= _minute(now - self.window) + self.slack
+        return self.covered_for(now, self.window, self.slack)
+
+    def mean_for(self, now: datetime, window: timedelta) -> Decimal | None:
+        start = _minute(now - window)
+        end = _minute(now)
+        means = [b[0] / b[1] for m, b in self._buckets.items() if start <= m <= end and b[1]]
+        return sum(means, D(0)) / len(means) if means else None
 
     def mean(self) -> Decimal | None:
-        count = sum(b[1] for b in self._buckets.values())
-        return sum((b[0] for b in self._buckets.values()), D(0)) / count if count else None
+        means = [b[0] / b[1] for b in self._buckets.values() if b[1]]
+        return sum(means, D(0)) / len(means) if means else None
 
     def decayed(self, now: datetime) -> bool:
         self._prune(now)
-        mean = self.mean()
-        return self.covered(now) and mean is not None and mean <= self.floor
+        mean = self.mean_for(now, self.window)
+        return self.covered_for(now, self.window, self.slack) and mean is not None and mean <= self.floor
 
     def snapshot(self) -> dict:
         return {"buckets": [[m.isoformat(), str(b[0]), b[1]] for m, b in sorted(self._buckets.items())]}
@@ -93,13 +108,30 @@ class EdgeDecayMonitor:
         self.floor = params.normal_exit_edge_floor_bps_per_hour / D(10_000)
         self.confirm = timedelta(minutes=params.normal_exit_confirm_minutes)
         self.max_hold = timedelta(hours=params.max_hold_hours)
-        self.window = EdgeWindow(self.confirm, self.floor)
+        self.fast_floor = (
+            None
+            if params.fast_exit_edge_floor_bps_per_hour is None
+            else params.fast_exit_edge_floor_bps_per_hour / D(10_000)
+        )
+        self.fast_confirm = timedelta(minutes=params.fast_exit_confirm_minutes)
+        self.settlement_grace = timedelta(minutes=params.exit_settlement_grace_minutes)
+        retention = max(self.confirm, self.fast_confirm) if self.fast_floor is not None else self.confirm
+        self.window = EdgeWindow(self.confirm, self.floor, retention=retention)
 
-    def update(self, now: datetime, opened_at: datetime, net_funding_per_hour: Decimal) -> ExitSignal | None:
+    def update(self, now: datetime, opened_at: datetime, net_funding_per_hour: Decimal, *,
+               next_positive_settlement_at: datetime | None = None) -> ExitSignal | None:
         if now - opened_at >= self.max_hold:
             return ExitSignal("max_hold_reached")
         self.window.add(now, net_funding_per_hour)
+        if self.fast_floor is not None and self.window.covered_for(now, self.fast_confirm):
+            fast_mean = self.window.mean_for(now, self.fast_confirm)
+            if fast_mean is not None and fast_mean <= self.fast_floor:
+                return ExitSignal("edge_decayed_fast")
         if self.window.decayed(now):
+            if (self.settlement_grace > timedelta(0)
+                    and next_positive_settlement_at is not None
+                    and timedelta(0) < next_positive_settlement_at - now <= self.settlement_grace):
+                return None
             return ExitSignal("edge_decayed")
         return None
 

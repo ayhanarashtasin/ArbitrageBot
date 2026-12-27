@@ -27,6 +27,7 @@ def entry_block_reason(trades, *, params: ResolvedParams, now: datetime, asset: 
     """
     if not configured(params):
         return None
+    reset_at = as_utc(reset_at)
     closed = []
     for trade in trades:
         if (trade.run_mode != params.run_mode or bool((trade.context or {}).get("shadow")) != shadow
@@ -34,6 +35,9 @@ def entry_block_reason(trades, *, params: ResolvedParams, now: datetime, asset: 
             continue
         at = as_utc(trade.closed_at)
         if at is None:
+            opened = as_utc(getattr(trade, "opened_at", None))
+            if reset_at is not None and opened is not None and opened <= reset_at:
+                continue
             return "entry_loss_evidence_unavailable"
         if at > now or (reset_at is not None and at <= reset_at):
             continue

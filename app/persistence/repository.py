@@ -174,6 +174,18 @@ class Repository:
             else:
                 row.value, row.updated_at = _json_safe(value), self.clock.now()
 
+    def delete_kv(self, key: str) -> bool:
+        """Delete a key-value entry in one non-buffered transaction and evict its cache entry."""
+        with self.session() as s:
+            row = s.get(m.KeyValue, key)
+            if row is None:
+                deleted = False
+            else:
+                s.delete(row)
+                deleted = True
+        self._kv_cache.pop(key, None)
+        return deleted
+
     def claim_telegram_open(self, bot_id: int, update_id: int, sent_at: int) -> bool:
         """Durable at-most-once claim before execution. Never buffer or defer a failed write."""
         key = f"telegram_open:{bot_id}"
@@ -228,8 +240,11 @@ class Repository:
     # ---- trades --------------------------------------------------------------------------------
     def next_trade_id(self) -> str:
         with self.session() as s:
-            n = s.scalar(select(func.count()).select_from(m.Trade)) or 0
-        return f"arb{n + 1:04d}"
+            ids = s.scalars(select(m.Trade.id).where(m.Trade.id.like("arb%")))
+            # Removing old trades leaves gaps; the row count can no longer identify the next trade.
+            suffixes = (trade_id[3:] for trade_id in ids)
+            last = max((int(suffix) for suffix in suffixes if suffix.isdecimal()), default=0)
+        return f"arb{last + 1:04d}"
 
     def create_trade(self, **fields) -> m.Trade:
         fields.setdefault("context", {})
@@ -762,13 +777,13 @@ class Repository:
         """Closed trades as the entry guards need them, without loading each trade's ~14 KB context."""
         with self.session() as s:
             rows = s.execute(
-                select(m.Trade.id, m.Trade.asset, m.Trade.run_mode, m.Trade.state, m.Trade.closed_at,
+                select(m.Trade.id, m.Trade.asset, m.Trade.run_mode, m.Trade.state, m.Trade.opened_at, m.Trade.closed_at,
                        m.Trade.context["shadow"].as_boolean(), m.Trade.context["manual"].as_boolean(),
                        m.Trade.pnl["total_realized_pnl"].as_string())
                 .where(m.Trade.state == "CLOSED", m.Trade.run_mode == run_mode)).all()
-        return [{"id": tid, "asset": asset, "run_mode": mode, "state": state, "closed_at": closed,
+        return [{"id": tid, "asset": asset, "run_mode": mode, "state": state, "opened_at": opened, "closed_at": closed,
                  "shadow": bool(shadow), "manual": bool(manual), "total_realized_pnl": total}
-                for tid, asset, mode, state, closed, shadow, manual, total in rows]
+                for tid, asset, mode, state, opened, closed, shadow, manual, total in rows]
 
     def all_funding_payments(self) -> list[m.FundingPayment]:
         with self.session() as s:

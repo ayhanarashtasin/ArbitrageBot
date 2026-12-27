@@ -31,6 +31,9 @@ class EdgeStats(BaseModel):
     mean_without_largest: Decimal | None = None
     # Duration supported by adjacent positive hourly observations, not a promise of future persistence.
     median_positive_edge_streak_hours: Decimal | None = None
+    # Contiguous 1h positive-edge run segments as (start_hour_offset, end_hour_offset) relative to timestamps[0]
+    # (or 0-based index when timestamps is None). None on legacy records created before this field existed.
+    positive_run_segments: tuple[tuple[int, int], ...] | None = None
 
 
 def _sign(x: Decimal) -> int:
@@ -53,20 +56,46 @@ def compute_edge_stats(edges: list[Decimal], timestamps: list[datetime] | None =
     flips = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
     best = run = 0
     runs = []
+    hourly_offsets: list[int] | None = None
+    if timestamps is None:
+        hourly_offsets = list(range(n))
+    else:
+        one_hour = timedelta(hours=1)
+        if all(
+            (t - timestamps[0]) % one_hour == timedelta(0) and (idx == 0 or t > timestamps[idx - 1])
+            for idx, t in enumerate(timestamps)
+        ):
+            hourly_offsets = [int((t - timestamps[0]) // one_hour) for t in timestamps]
+    segments: list[tuple[int, int]] | None = [] if hourly_offsets is not None else None
+    seg_start: int | None = None
+    seg_end: int | None = None
     for i, e in enumerate(edges):
         if timestamps is not None and i and timestamps[i] - timestamps[i - 1] != timedelta(hours=1):
             if run:
                 runs.append(Decimal(max(0, run - 1)))
+                if segments is not None and seg_start is not None and seg_end is not None:
+                    segments.append((seg_start, seg_end))
             run = 0  # an absent hour is never evidence of continued positive funding
+            seg_start = seg_end = None
         if e > 0:
             run += 1
+            if hourly_offsets is not None:
+                offset = hourly_offsets[i]
+                if seg_start is None:
+                    seg_start = offset
+                seg_end = offset
         else:
             if run:
                 runs.append(Decimal(max(0, run - 1)))
+                if segments is not None and seg_start is not None and seg_end is not None:
+                    segments.append((seg_start, seg_end))
             run = 0
+            seg_start = seg_end = None
         best = max(best, run)
     if run:
         runs.append(Decimal(max(0, run - 1)))
+        if segments is not None and seg_start is not None and seg_end is not None:
+            segments.append((seg_start, seg_end))
     return EdgeStats(
         mean=statistics.mean(edges),
         median=statistics.median(edges),
@@ -82,4 +111,5 @@ def compute_edge_stats(edges: list[Decimal], timestamps: list[datetime] | None =
         top_three_positive_contribution=sum(positives[:3], Decimal(0)) / positive_total if positive_total else None,
         mean_without_largest=(total - max(edges)) / (n - 1) if n > 1 else None,
         median_positive_edge_streak_hours=statistics.median(runs) if runs else Decimal(0),
+        positive_run_segments=tuple(segments) if segments is not None else None,
     )

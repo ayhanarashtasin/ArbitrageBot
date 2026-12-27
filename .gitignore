@@ -66,3 +66,4 @@ ehthumbs.db
 # Private operations reports (they describe this server; the repository is public)
 # ==============================================================================
 AUDIT-*.md
+memory.md

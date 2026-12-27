@@ -121,3 +121,63 @@ def test_invalid_live_candle_evidence_never_produces_an_entry_score(kind):
         c[20] = c[20].model_copy(update={"close": D(0)})
     score = low_vol_score(c, c, rv_window=60, basis_window=60, min_observations=500, now=T0)
     assert not score.available and not entry_allowed(score, D(60))
+
+
+def test_max_missing_tolerates_bounded_gaps_without_interpolating_or_crossing_gaps():
+    from tests.unit.helpers import T0
+    # 650 bars with calm early (100.0) and calm late (120.0) separated by a missing bar at index 100.
+    # A 20% price jump sits across the missing bar: because rolling windows stay strictly inside
+    # contiguous 1m segments without interpolating or crossing the gap, RV stays 0 (not blown up by the jump).
+    prices = [100.0] * 101 + [120.0] * 549
+    c = candles(prices, start=T0 - timedelta(minutes=650))
+    c_gap = c[:100] + c[101:]  # 1 missing bar at index 100; segments are 100 bars + 549 bars
+
+    assert not low_vol_score(c_gap, c_gap, rv_window=60, basis_window=60, min_observations=500, now=T0).available
+    ok = low_vol_score(c_gap, c_gap, rv_window=60, basis_window=60, min_observations=500, now=T0, max_missing=1)
+    assert ok.available and ok.low_vol_score == D(0)
+    assert ok.rv_observations == (100 - 60) + (549 - 60)  # 40 + 489 = 529
+    assert ok.basis_observations == 529
+
+    # Distinct single missing bars on long vs short (1 missing per leg, 2 gaps in aligned intersection) also work.
+    c_gap_other = c[:200] + c[201:]
+    both = low_vol_score(c_gap, c_gap_other, rv_window=60, basis_window=60, min_observations=400, now=T0, max_missing=1)
+    assert both.available
+    assert both.rv_observations == (100 - 60) + (99 - 60) + (449 - 60)  # 40 + 39 + 389 = 468
+
+    # Exceeding max_missing on a leg fails closed.
+    c_two_gaps = c[:100] + c[102:]  # 2 missing bars
+    too_many = low_vol_score(c_two_gaps, c, rv_window=60, basis_window=60, min_observations=400, now=T0, max_missing=1)
+    assert not too_many.available and "too many missing" in (too_many.reason or "")
+
+    # Gap inside the latest window (trailing segment < max(rv_window, basis_window) + 1 = 61 bars) fails closed.
+    c_recent_gap = c[:600] + c[601:]  # trailing segment has 49 bars < 61
+    recent = low_vol_score(c_recent_gap, c_recent_gap, rv_window=60, basis_window=60, min_observations=400,
+                           now=T0, max_missing=5)
+    assert not recent.available and "latest volatility window" in (recent.reason or "")
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "unordered", "future", "stale", "invalid_price"])
+def test_max_missing_never_relaxes_non_gap_integrity_checks(kind):
+    from tests.unit.helpers import T0
+    c = candles([100] * 650, start=T0 - timedelta(minutes=650))
+    if kind == "duplicate":
+        c.insert(100, c[100])
+    elif kind == "unordered":
+        c.reverse()
+    elif kind == "future":
+        c.append(c[-1].model_copy(update={"open_time": T0}))
+    elif kind == "stale":
+        c = [v.model_copy(update={"open_time": v.open_time - timedelta(days=1)}) for v in c]
+    else:
+        c[20] = c[20].model_copy(update={"close": D(0)})
+    score = low_vol_score(c, c, rv_window=60, basis_window=60, min_observations=500, now=T0, max_missing=10)
+    assert not score.available and not entry_allowed(score, D(60))
+
+
+def test_public_check_uses_max_1m_candles_cap():
+    import inspect
+    from app.market_data.volatility import MAX_1M_CANDLES
+    from app.tools import public_check
+    assert MAX_1M_CANDLES == 999
+    assert "MAX_1M_CANDLES" in inspect.getsource(public_check.check)
+    assert "1500" not in inspect.getsource(public_check.check)

@@ -45,3 +45,32 @@ def test_check_reports_rejected_authentication_without_exposing_the_token(tmp_pa
     assert main(["check"], transport=httpx.MockTransport(lambda r: httpx.Response(401))) == 1
     out = json.loads(capsys.readouterr().out)
     assert not out["authenticated"] and out["http_status"] == 401
+
+
+def test_clear_block_calls_clear_block_new_trades_endpoint_and_respects_conflicts(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADMIN_API_TOKEN", "private-admin-token")
+    rt = runtime(admin_api_token="private-admin-token")
+    rt.repo.set_kv("block_new_trades", {"reason": "trade arb0001 needs manual intervention"})
+    api = TestClient(create_app(rt, start_runner=False))
+
+    def request(req):
+        result = api.post(req.url.path, headers={"X-Admin-Token": req.headers["X-Admin-Token"]},
+                          json=json.loads(req.content))
+        return httpx.Response(result.status_code, content=result.content)
+
+    transport = httpx.MockTransport(request)
+    # Conflict when recovery_issues is non-empty.
+    rt.engine.recovery_issues["arb0001"] = "manual intervention required"
+    assert main(["clear-block", "--reason", "operator verified flat"], transport=transport) == 1
+    assert "private-admin-token" not in capsys.readouterr().out
+    assert rt.engine.blocked() is not None
+
+    # Succeeds once unresolved issue is cleared.
+    rt.engine.recovery_issues.clear()
+    assert main(["clear-block", "--reason", "operator verified flat"], transport=transport) == 0
+    raw = capsys.readouterr().out
+    assert "private-admin-token" not in raw
+    payload = json.loads(raw)
+    assert payload["cleared"] is True and payload["was_blocked"] is True and payload["new_trades_blocked"] is None
+    assert rt.engine.blocked() is None

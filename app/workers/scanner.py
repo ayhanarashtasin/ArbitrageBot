@@ -27,7 +27,7 @@ from uuid import uuid4
 
 from app.core.clock import Clock
 from app.core.config import ZeroDeltaSettings
-from app.core.trading_config import DEFAULT_PAPER_FEE_BPS, PAPER_FEES_BPS, ResolvedParams
+from app.core.trading_config import ResolvedParams, paper_fee_fractions
 from app.domain.market import FundingInfo, InstrumentMeta, OrderBook
 from app.exchanges.base import ExchangeAdapter, ExchangeError
 from app.exchanges.registry import binding_for, is_excluded
@@ -292,9 +292,9 @@ class Scanner:
         self.repo.record_many(rows)  # one transaction per coin, not one per row
 
     # ---- direct verification ------------------------------------------------------------------
-    def _leg_fee(self, adapter: ExchangeAdapter) -> tuple[Decimal, bool]:
-        taker_bps, _ = PAPER_FEES_BPS.get(adapter.name, DEFAULT_PAPER_FEE_BPS)
-        return taker_bps / BPS, False  # an assumption: the account's own fee tier needs a signed call (live mode)
+    def _leg_fee(self, adapter: ExchangeAdapter) -> tuple[Decimal, Decimal, bool]:
+        taker, maker = paper_fee_fractions(adapter.name)
+        return taker, maker, False  # an assumption: the account's own fee tier needs a signed call (live mode)
 
     async def _prepare(self, adapter: ExchangeAdapter, leg) -> tuple[InstrumentMeta, list]:
         """Symbol and the slow, retry-prone 1-minute candles."""
@@ -305,37 +305,38 @@ class Scanner:
         return meta, await adapter.get_closed_candles(meta.symbol, "1m", candles_needed(self.params))
 
     async def _reference_data(self, adapter: ExchangeAdapter, meta: InstrumentMeta
-                              ) -> tuple[Decimal, bool, tuple[tuple[datetime, Decimal], ...]]:
+                              ) -> tuple[Decimal, Decimal | None, bool, tuple[tuple[datetime, Decimal], ...]]:
         """Fees and settlement history may be slow. Finish them on BOTH legs before capturing execution data."""
-        fee, verified = self._leg_fee(adapter)
+        fee, maker_fee, verified = self._leg_fee(adapter)
         try:
             schedule = await adapter.get_fee_schedule(meta.symbol)
-            fee, verified = schedule.taker_fraction, schedule.verified
+            fee, maker_fee, verified = schedule.taker_fraction, schedule.maker_fraction, schedule.verified
         except ExchangeError:
             pass  # public data only: keep the labelled assumption
         live_fees = getattr(self.engine.provider, "fee_schedule", None)
         if live_fees is not None:  # live mode: the account's real tier, read through its signed client
             schedule = await live_fees(adapter.name, meta)
             if schedule is not None and schedule.verified:
-                fee, verified = schedule.taker_fraction, True
+                fee, maker_fee, verified = schedule.taker_fraction, schedule.maker_fraction, True
         history = []
         try:  # the venue's last SETTLED rate: what Zero Delta shows, for the cross-check
             history = await adapter.get_funding_history(meta.symbol, 3)
         except (ExchangeError, ValueError) as exc:
             log.info("no settled funding for %s on %s: %s", meta.symbol, adapter.name, exc)
-        return fee, verified, tuple(history)
+        return fee, maker_fee, verified, tuple(history)
 
     def _snapshot(self, adapter: ExchangeAdapter, meta: InstrumentMeta, funding: FundingInfo, book: OrderBook,
-                  reference: tuple[Decimal, bool, tuple[tuple[datetime, Decimal], ...]]) -> LegData:
-        fee, verified, history = reference
+                  reference: tuple[Decimal, Decimal | None, bool, tuple[tuple[datetime, Decimal], ...]]) -> LegData:
+        fee, maker_fee, verified, history = reference
         key = (adapter.name, meta.symbol)
         estimates = self._funding_estimates.setdefault(key, deque(maxlen=512))
         estimates.append(funding)
         while len(self._funding_estimates) > 64:
             self._funding_estimates.pop(next(iter(self._funding_estimates)))
         settled = history[-1][1] / funding.interval_hours if history and funding.interval_hours else None
-        return LegData(meta=meta, funding=funding, book=book, taker_fee=fee, fee_verified=verified,
-                       settled_rate_per_hour=settled, settled_history=history, predicted_history=tuple(estimates))
+        return LegData(meta=meta, funding=funding, book=book, taker_fee=fee, maker_fee=maker_fee,
+                       fee_verified=verified, settled_rate_per_hour=settled, settled_history=history,
+                       predicted_history=tuple(estimates))
 
     async def _verification_data(self, pair: PairAnalytics, *, fallback_class: str | None = None
                                  ) -> tuple[LegData, LegData, VolScore, str | None] | None:
@@ -360,7 +361,8 @@ class Scanner:
                                          short_src.get_order_book(short_meta.symbol))
             vol: VolScore = low_vol_score(long_c, short_c, rv_window=self.params.rv_window_minutes,
                                           basis_window=self.params.basis_vol_window_minutes,
-                                          min_observations=self.params.vol_min_observations, now=self.clock.now())
+                                          min_observations=self.params.vol_min_observations, now=self.clock.now(),
+                                          max_missing=self.params.vol_max_missing_1m_candles)
             limit = self.params.max_market_data_age_ms
             if max(lb.age_ms(self.clock.now()), sb.age_ms(self.clock.now())) > limit:
                 # one retry of both books: a cached or quiet snapshot often looks old while the next reply is fresh
@@ -453,8 +455,12 @@ class Scanner:
             raise ManualEntryRejected("New entries are paused by the kill switch.")
         if blocked := self.engine.blocked():
             raise ManualEntryRejected(f"New trades are blocked: {blocked}.")
-        if any(t.asset == pair.asset for t in self.repo.unfinished_trades()):
-            raise ManualEntryRejected(f"There is already an unfinished trade for {pair.asset}.")
+        held = self.engine.conflicting_trade(pair.asset, pair.long_leg.venue_name, pair.short_leg.venue_name,
+                                             manual=True)
+        if held is not None:  # paper: only this exact route; live: any route of the coin (project.md section 86)
+            same = (held.long_venue, held.short_venue) == (pair.long_leg.venue_name, pair.short_leg.venue_name)
+            raise ManualEntryRejected(f"{pair.asset} Long {held.long_venue} / Short {held.short_venue} is already open "
+                                      f"({held.id}). " + ("" if same else "One live trade per coin. ") + nothing)
         # The operator's own trade: the loss guards and portfolio limits are the automatic strategy's (section 84).
 
         try:
@@ -557,8 +563,10 @@ class Scanner:
     def _candidate_pairs(self, analysis: AssetAnalysis, newest: datetime | None
                          ) -> tuple[list[PairAnalytics], list[PairAnalytics]]:
         """(pairs now, the same coin's pairs one week earlier). Reads only its arguments: safe in a worker thread."""
-        pairs = [p for p in generate_pairs(analysis, self.zd_settings) if p.status == "OK" and p.stats]
-        earlier = [p for p in generate_pairs(analysis, self.zd_settings, as_of=newest - WEEK)
+        orient = self.params.selection_metric
+        pairs = [p for p in generate_pairs(analysis, self.zd_settings, orient_by=orient)
+                 if p.status == "OK" and p.stats]
+        earlier = [p for p in generate_pairs(analysis, self.zd_settings, as_of=newest - WEEK, orient_by=orient)
                    if p.status == "OK" and p.stats] if newest and analysis.source != "postgres" else []
         return pairs, earlier
 
@@ -664,8 +672,8 @@ class Scanner:
 
     # ---- step 3: simulate ----------------------------------------------------------------------
     def _fee(self, adapter: ExchangeAdapter | None) -> Decimal:
-        taker_bps, _ = PAPER_FEES_BPS.get(adapter.name, DEFAULT_PAPER_FEE_BPS) if adapter else DEFAULT_PAPER_FEE_BPS
-        return taker_bps / BPS
+        taker, _ = paper_fee_fractions(adapter.name if adapter else None)
+        return taker
 
     async def _load_bars(self, assets: set[str], pairs: dict[str, PairAnalytics]) -> None:
         """Hourly prices of each picked coin, so the simulation can apply the 30 % / 10 % equity exits."""
@@ -1184,8 +1192,13 @@ class Scanner:
                 raise ZeroDeltaError("Zero Delta database is not configured")
             batch = await self.zd.refresh_summary()
             await self.repo.offload(lambda: self.repo.save_summary_batch(batch.model_dump(mode="json")))  # ~2.3 MB
+            now = self.clock.now()
+            busy = {t.asset for t in self.repo.unfinished_trades()}
+            skip_assets = busy | set(self._earnings_block)
+            skip_pairs = {k for k, (until, _) in self._parked.items() if now < until}
             pool = screen_summary(batch, None if "ALL" in assets else set(assets), self._excluded_assets,
-                self.zd_settings.min_avg_24h_volume_usd, self.zd_settings.research_pair_limit, self._exec_source)
+                self.zd_settings.min_avg_24h_volume_usd, self.zd_settings.research_pair_limit, self._exec_source,
+                skip_assets=skip_assets, skip_pairs=skip_pairs)
             self._db_candidate_markets = {}
             for p in pool:
                 self._db_candidate_markets.setdefault(p["asset"], set()).update(

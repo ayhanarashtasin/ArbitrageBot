@@ -98,6 +98,17 @@ def test_unfinished_trades_exclude_terminal_states():
     assert r.next_trade_id() == "arb0005"
 
 
+def test_next_trade_id_continues_after_history_is_trimmed():
+    r, _ = repo()
+    assert r.next_trade_id() == "arb0001"
+    new_trade(r, "arb0108", "CLOSED")
+    new_trade(r, "arb0111", "HEDGED_OPEN")
+    assert r.next_trade_id() == "arb0112"
+    new_trade(r, "arb9999", "CLOSED")
+    new_trade(r, "arb10000", "HEDGED_OPEN")
+    assert r.next_trade_id() == "arb10001"
+
+
 def test_orders_are_keyed_by_client_id_and_updated_not_duplicated():
     r, _ = repo()
     new_trade(r)

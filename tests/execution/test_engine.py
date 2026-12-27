@@ -827,3 +827,306 @@ def test_venue_disconnect_alert_names_the_failed_endpoint_and_recovers():
     source.get_funding_info = original
     w.step()
     assert w.state() is TradeState.HEDGED_OPEN
+
+
+def test_next_positive_settlement_handles_shared_and_distinct_leg_timestamps():
+    from app.execution.engine import Observation, _next_positive_settlement
+    from tests.unit.helpers import funding
+
+    t1 = T0 + timedelta(minutes=5)
+    t2 = T0 + timedelta(hours=1)
+    past = T0 - timedelta(minutes=1)
+
+    def f(rate, at):
+        return funding(rate, interval=1, now=T0).model_copy(update={"next_funding_time": at})
+
+    # Shared timestamp: net = short - long.
+    assert _next_positive_settlement(Observation(funding={"long": f("0.0001", t1), "short": f("0.0003", t1)}), T0) == t1
+    assert _next_positive_settlement(Observation(funding={"long": f("0.0002", t1), "short": f("0.0002", t1)}), T0) is None
+    assert _next_positive_settlement(Observation(funding={"long": f("0.0003", t1), "short": f("0.0001", t1)}), T0) is None
+    assert _next_positive_settlement(Observation(funding={"long": f("-0.0003", t1), "short": f("-0.0001", t1)}), T0) == t1
+
+    # Distinct timestamps: short receives (>0) or long receives (<0).
+    assert _next_positive_settlement(Observation(funding={"long": f("0.0005", t2), "short": f("0.0002", t1)}), T0) == t1
+    assert _next_positive_settlement(Observation(funding={"long": f("-0.0002", t1), "short": f("-0.0005", t2)}), T0) == t1
+    assert _next_positive_settlement(Observation(funding={"long": f("-0.0002", t2), "short": f("-0.0005", t1)}), T0) == t2
+    assert _next_positive_settlement(Observation(funding={"long": f("0.0002", t1), "short": f("-0.0005", t2)}), T0) is None
+
+    # Past or None timestamps ignored.
+    assert _next_positive_settlement(Observation(funding={"long": f("0", past), "short": f("0.001", past)}), T0) is None
+    assert _next_positive_settlement(Observation(funding={"long": f("0", None), "short": f("0.001", None)}), T0) is None
+
+
+def test_next_positive_settlement_combines_ms_jitter_within_5_seconds():
+    from app.execution.engine import Observation, _next_positive_settlement
+    from tests.unit.helpers import funding
+
+    base = T0 + timedelta(minutes=5)
+
+    def f(rate, at):
+        return funding(rate, interval=1, now=T0).model_copy(update={"next_funding_time": at})
+
+    # 3 ms jitter at shared boundary: long pays -10 bps, short receives +2 bps -> net -8 bps (NOT positive).
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0010", base),
+        "short": f("0.0002", base + timedelta(milliseconds=3)),
+    }), T0) is None
+    # Reversed order (short reports 3 ms earlier than long): still combined into net -8 bps -> None.
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0010", base + timedelta(milliseconds=3)),
+        "short": f("0.0002", base),
+    }), T0) is None
+
+    # 2 ms jitter straddling a minute boundary (11:59:59.999 vs 12:00:00.001) -> still combined!
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0010", base - timedelta(milliseconds=1)),
+        "short": f("0.0002", base + timedelta(milliseconds=1)),
+    }), T0) is None
+
+    # Exact 5 s boundary combined -> net -8 bps -> None.
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0010", base),
+        "short": f("0.0002", base + timedelta(seconds=5)),
+    }), T0) is None
+
+    # Beyond 5 s (6 s apart) -> distinct settlements; positive leg at base + 6 s stands on its own.
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0010", base),
+        "short": f("0.0002", base + timedelta(seconds=6)),
+    }), T0) == base + timedelta(seconds=6)
+
+    # 3 ms jitter with positive net cashflow (-2 bps + 10 bps = +8 bps) -> returns earliest timestamp.
+    assert _next_positive_settlement(Observation(funding={
+        "long": f("0.0002", base),
+        "short": f("0.0010", base + timedelta(milliseconds=3)),
+    }), T0) == base
+
+
+def test_engine_defers_normal_exit_for_imminent_positive_settlement_but_fast_exit_is_not_deferred(monkeypatch):
+    from tests.unit.helpers import funding
+
+    w = World(settings_kw=dict(
+        normal_exit_confirm_minutes=60,
+        normal_exit_edge_floor_bps_per_hour=D("0.5"),  # 0.00005/h
+        fast_exit_edge_floor_bps_per_hour=D("-2"),     # -0.0002/h
+        fast_exit_confirm_minutes=15,
+        exit_settlement_grace_minutes=10,
+    ))
+    enter_fully(w)
+    active = w.engine.active["arb0001"]
+    settle_at = w.clock.now() + timedelta(minutes=65)
+
+    def bind_funding(src):
+        async def get_funding_info(symbol: str):
+            return funding(src.rate_per_hour, interval=1, venue=src.name, now=w.clock.now()).model_copy(
+                update={"symbol": symbol, "next_funding_time": settle_at})
+        monkeypatch.setattr(src, "get_funding_info", get_funding_info)
+
+    bind_funding(w.src["L"])
+    bind_funding(w.src["S"])
+
+    # Positive but below normal floor (0.00002/h < 0.00005/h): normal decay covered at +60m,
+    # while `settle_at` is 5m away (within 10m grace) and pays positive net cashflow -> deferred!
+    w.src["L"].rate_per_hour = D("0")
+    w.src["S"].rate_per_hour = D("0.00002")
+    for _ in range(60):
+        w.clock.advance(minutes=1)
+        w.step()
+    assert w.state() is TradeState.HEDGED_OPEN  # deferred because positive settlement is 5m away
+
+    # Advance past settlement -> deferral ends and normal exit begins!
+    w.clock.advance(minutes=6)
+    settle_at = settle_at + timedelta(hours=1)
+    w.step()
+    assert w.state() is TradeState.EXITING and active.exit_reason == "edge_decayed"
+
+    # Second trade: severe negative funding triggers fast exit even with positive settlement 2m away.
+    w2 = World(settings_kw=dict(
+        normal_exit_confirm_minutes=60,
+        normal_exit_edge_floor_bps_per_hour=D("0"),
+        fast_exit_edge_floor_bps_per_hour=D("-2"),
+        fast_exit_confirm_minutes=15,
+        exit_settlement_grace_minutes=10,
+    ))
+    enter_fully(w2)
+    a2 = w2.engine.active["arb0001"]
+    t_soon = w2.clock.now() + timedelta(minutes=20)
+
+    def bind_soon(src, rate_fn):
+        async def get_funding_info(symbol: str):
+            return funding(rate_fn(), interval=1, venue=src.name, now=w2.clock.now()).model_copy(
+                update={"symbol": symbol, "next_funding_time": t_soon})
+        monkeypatch.setattr(src, "get_funding_info", get_funding_info)
+
+    # Short negative (-0.0005/h), long 0 -> severe negative edge; even if we manually pass an imminent
+    # positive settlement on another leg timestamp, fast exit is never deferred.
+    bind_soon(w2.src["L"], lambda: D("0"))
+    bind_soon(w2.src["S"], lambda: D("-0.0005"))
+    for _ in range(18):
+        w2.clock.advance(minutes=1)
+        w2.step()
+        if w2.state() is TradeState.EXITING:
+            break
+    assert w2.state() is TradeState.EXITING and a2.exit_reason == "edge_decayed_fast"
+
+
+def test_entry_step_distinguishes_passive_maker_timeout_from_slippage_and_retries_cleanly(monkeypatch):
+    from app.execution.pair_executor import SliceRefused
+
+    w = World()
+    active = w.open()
+    orig_entry = active.executor.entry_slice
+    attempts = []
+
+    async def scripted_entry(index, notional, *args, **kwargs):
+        attempts.append(index)
+        if len(attempts) == 1:
+            raise SliceRefused("passive_maker_timeout: passive leg unfilled after 20s")
+        if len(attempts) == 2:
+            raise SliceRefused("long: expected slippage 9.0 bps on L exceeds 5 bps")
+        return await orig_entry(index, notional, *args, **kwargs)
+
+    monkeypatch.setattr(active.executor, "entry_slice", scripted_entry)
+
+    # 1) Passive maker timeout: waits with distinct reason, does NOT increment entry_done or abort trade.
+    w.step()
+    assert active.entry_done == 0 and w.state() is TradeState.ENTERING
+    assert active.gate_wait == "passive_maker_timeout"
+    assert w.repo.slices(active.id, "entry") == []
+    waits = [a.data["reason"] for a in w.repo.audit_for(active.id) if a.kind == "entry_slice_waiting"]
+    assert waits == ["passive_maker_timeout"]
+
+    # Before watch_interval_seconds elapses, gate_next_check throttles retries even with entry_slice_gates=False.
+    w.clock.advance(seconds=5)
+    w.step()
+    assert attempts == [0]
+
+    # 2) After watch interval, slippage refusal: distinct reason "slippage_at_submission".
+    w.clock.advance(seconds=w.params.watch_interval_seconds)
+    w.step()
+    assert active.entry_done == 0 and active.gate_wait == "slippage_at_submission"
+    waits = [a.data["reason"] for a in w.repo.audit_for(active.id) if a.kind == "entry_slice_waiting"]
+    assert waits == ["passive_maker_timeout", "slippage_at_submission"]
+
+    # 3) After watch interval, next poll succeeds on the exact same slice index 0 and clears gate_wait cleanly.
+    w.clock.advance(seconds=w.params.watch_interval_seconds)
+    w.step()
+    assert attempts == [0, 0, 0]
+    assert active.entry_done == 1 and active.gate_wait is None and w.state() is TradeState.ENTERING
+    assert len(w.repo.slices(active.id, "entry")) == 1
+
+
+@pytest.mark.parametrize("entry_slice_gates", [True, False])
+def test_repeated_passive_maker_timeouts_suppress_duplicate_audits_alerts_and_entry_delay_drift(
+    entry_slice_gates, monkeypatch
+):
+    from app.execution.pair_executor import SliceRefused
+
+    w = World(settings_kw=dict(entry_slice_gates=entry_slice_gates, watch_interval_seconds=60))
+    active = w.open()
+    orig_entry = active.executor.entry_slice
+    attempts = []
+
+    async def gates_pass(*args, **kwargs):
+        return None
+
+    async def scripted_entry(index, notional, *args, **kwargs):
+        attempts.append(index)
+        if len(attempts) <= 3:
+            w.clock.advance(seconds=20)  # passive polling duration
+            raise SliceRefused("passive_maker_timeout: passive leg unfilled after 20s")
+        return await orig_entry(index, notional, *args, **kwargs)
+
+    monkeypatch.setattr(w.engine, "_slice_gates", gates_pass)
+    monkeypatch.setattr(active.executor, "entry_slice", scripted_entry)
+
+    # Three consecutive passive maker timeouts separated by watch_interval_seconds (60s).
+    for _ in range(3):
+        w.step()
+        # Mid-interval poll must be skipped by gate_next_check without touching entry_slice.
+        w.clock.advance(seconds=10)
+        w.step()
+        w.clock.advance(seconds=50)
+
+    assert attempts == [0, 0, 0]
+    assert active.entry_done == 0 and active.gate_wait == "passive_maker_timeout"
+    assert active.entry_delay == timedelta(0)  # never inflated while still waiting
+    audits = w.repo.audit_for(active.id)
+    assert [a.data["reason"] for a in audits if a.kind == "entry_slice_waiting"] == ["passive_maker_timeout"]
+    assert [a for a in audits if a.kind == "entry_slice_resumed"] == []
+    assert len(w.alerts("entry_paused")) == 1
+
+    # Fourth attempt succeeds: emits ONE entry_slice_resumed and shifts entry_delay by actual elapsed wait once.
+    expected_delay = w.clock.now() - active.entry_plan.due_time(0)
+    w.step()
+    assert attempts == [0, 0, 0, 0]
+    assert active.entry_done == 1 and active.gate_wait is None and active.gate_next_check is None
+    assert active.entry_delay == expected_delay
+    assert w.repo.get_trade(active.id).context["entry_delay_s"] == pytest.approx(expected_delay.total_seconds())
+    audits = w.repo.audit_for(active.id)
+    assert [a.data["reason"] for a in audits if a.kind == "entry_slice_waiting"] == ["passive_maker_timeout"]
+    assert [a.data["after"] for a in audits if a.kind == "entry_slice_resumed"] == ["passive_maker_timeout"]
+    assert len(w.alerts("entry_paused")) == 1
+
+
+def test_slice_gates_enforces_asymmetric_interval_edge_surcharge_bps(monkeypatch):
+    from tests.execution.test_scanner import Rig
+    from tests.unit.helpers import funding
+
+    r_base = Rig(params_kw=dict(min_expected_net_edge_bps=1, asymmetric_interval_edge_surcharge_bps=0))
+    r_base.scan()
+    active_base = r_base.engine.active["arb0001"]
+    long_interval = [1]
+    orig_long_funding = r_base.src["L"].get_funding_info
+
+    async def custom_long_funding(symbol: str):
+        info = await orig_long_funding(symbol)
+        now = r_base.clock.now()
+        return funding(r_base.src["L"].rate_per_hour, interval=long_interval[0], venue="L", now=now).model_copy(
+            update={"symbol": symbol, "next_funding_time": info.next_funding_time}
+        )
+
+    monkeypatch.setattr(r_base.src["L"], "get_funding_info", custom_long_funding)
+    obs_base = run(r_base.engine.observe(active_base))
+    # Asymmetric intervals (1h vs 8h) pass when surcharge=0.
+    assert run(r_base.engine._slice_gates(active_base, obs_base, active_base.entry_plan.child_notional)) is None
+    net_bps = D(r_base.repo.get_trade(active_base.id).context["last_slice_economics"]["metrics"]["expected_net_edge_bps"])
+    assert net_bps > D(1)
+
+    # Additive floor (min_expected_net_edge_bps + surcharge): surcharge < net_bps on its own, yet
+    # min_expected_net_edge_bps (1) + surcharge > net_bps -> incremental slice gate rejects with expected_net_edge.
+    surcharge = net_bps - D("0.5")
+    assert surcharge < net_bps < D(1) + surcharge
+    r_base.engine.params = r_base.params.model_copy(update={"asymmetric_interval_edge_surcharge_bps": surcharge})
+    assert (run(r_base.engine._slice_gates(active_base, obs_base, active_base.entry_plan.child_notional))
+            == "expected_net_edge")
+
+    # Same intervals (8h vs 8h) -> surcharge does NOT apply, slice gate passes cleanly even though net_bps < 1 + surcharge.
+    long_interval[0] = 8
+    assert run(r_base.engine._slice_gates(active_base, obs_base, active_base.entry_plan.child_notional)) is None
+    same_net_bps = D(
+        r_base.repo.get_trade(active_base.id).context["last_slice_economics"]["metrics"]["expected_net_edge_bps"]
+    )
+    assert same_net_bps < D(1) + surcharge
+
+
+@pytest.mark.parametrize("mode,expected_force_taker", [
+    ("normal", False),
+    ("controlled", True),
+    ("manual", True),
+])
+def test_run_exit_sets_force_taker_only_for_non_normal_exit_modes(mode, expected_force_taker, monkeypatch):
+    w = World()
+    enter_fully(w)
+    active = w.engine.active["arb0001"]
+    seen = []
+    orig_exit = active.executor.exit_slice
+
+    async def spy_exit(index, slices_left, *, attempt=1, force_taker=False, **kwargs):
+        seen.append(force_taker)
+        return await orig_exit(index, slices_left, attempt=attempt)
+
+    monkeypatch.setattr(active.executor, "exit_slice", spy_exit)
+    run(w.engine._begin_exit(active, mode, f"test_{mode}"))
+    run(w.engine._run_exit(active))
+    assert seen == [expected_force_taker]

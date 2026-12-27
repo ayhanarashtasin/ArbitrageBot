@@ -32,7 +32,9 @@ APR = Decimal(8760)
 
 
 def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[str], min_volume: Decimal,
-                   count: int, source_for_venue: Callable) -> list[dict]:
+                   count: int, source_for_venue: Callable, *,
+                   skip_assets: set[str] | None = None,
+                   skip_pairs: set[tuple[str, str, str]] | None = None) -> list[dict]:
     """Provisional pair spreads. Reserve half the budget for executable routes, including alternatives."""
     grouped = {}
     for m in batch.markets:
@@ -40,6 +42,7 @@ def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[s
             if m.avg_apr_7d is not None:
                 grouped.setdefault(m.coin, []).append(m)
     candidates = []
+    live_24h_keys: set[tuple[str, str, str]] = set()
     for coin, markets in grouped.items():
         for a, b in combinations(markets, 2):
             low, high = sorted((a, b), key=lambda m: (m.avg_apr_7d, m.exchange))
@@ -47,6 +50,10 @@ def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[s
             if edge <= 0 or low.venue_name == high.venue_name:
                 continue
             ls, ss = source_for_venue(low.venue_name), source_for_venue(high.venue_name)
+            hi_24 = high.apr_windows.get("avg_apr_24h")
+            lo_24 = low.apr_windows.get("avg_apr_24h")
+            if hi_24 is None or lo_24 is None or hi_24 - lo_24 > 0:
+                live_24h_keys.add((coin, low.exchange, high.exchange))
             candidates.append({"asset": coin, "long": low.venue_name, "short": high.venue_name,
                 "long_exchange": low.exchange, "short_exchange": high.exchange,
                 "provisional_apr": float(edge), "executable": ls is not None and ss is not None and ls is not ss})
@@ -59,7 +66,20 @@ def screen_summary(batch: SummaryBatch, assets: set[str] | None, excluded: set[s
             seen.add(r["asset"])
         return first + rest
 
-    executable = diversified([p for p in candidates if p["executable"]])
+    def skipped(p: dict) -> bool:
+        if skip_assets and p["asset"] in skip_assets:
+            return True
+        if skip_pairs and (
+            (p["asset"], p["long"], p["short"]) in skip_pairs
+            or (p["asset"], p["long_exchange"], p["short_exchange"]) in skip_pairs
+        ):
+            return True
+        return False
+
+    exec_all = [p for p in candidates if p["executable"] and not skipped(p)]
+    live_exec = [p for p in exec_all if (p["asset"], p["long_exchange"], p["short_exchange"]) in live_24h_keys]
+    stale_exec = [p for p in exec_all if (p["asset"], p["long_exchange"], p["short_exchange"]) not in live_24h_keys]
+    executable = diversified(live_exec) + diversified(stale_exec)
     reserved = count // 2
     # If every slot goes to a different coin, alternatives never get their history validated. Give the leading
     # executable coins space for a fallback, then use any unclaimed slots to diversify as before.

@@ -68,3 +68,28 @@ def test_bad_accounting_evidence_blocks_new_exposure(value):
 def test_invalid_guard_configuration_is_refused(field, value):
     with pytest.raises(ValueError):
         TradingSettings(_env_file=None, **{field: value})
+
+
+def test_closed_trade_missing_closed_at_respects_reset_at_via_opened_at():
+    params = TradingSettings(_env_file=None, max_consecutive_losses=1).resolve()
+    legacy = SimpleNamespace(id="old", asset="BTC", pnl={"total_realized_pnl": "-5"},
+                             state="CLOSED", context={"shadow": False}, run_mode="paper",
+                             opened_at=T0 - timedelta(days=1), closed_at=None)
+    # Without reset: fails closed.
+    assert entry_block_reason([legacy], params=params, now=T0, asset="BTC", shadow=False) == "entry_loss_evidence_unavailable"
+    # With reset at or after opened_at: ignored cleanly.
+    assert entry_block_reason([legacy], params=params, now=T0, asset="BTC", shadow=False, reset_at=T0) is None
+    assert entry_block_reason([legacy], params=params, now=T0, asset="BTC", shadow=False,
+                              reset_at=legacy.opened_at) is None
+    # Broken record opened AFTER reset_at: still fails closed!
+    newer = SimpleNamespace(id="new", asset="BTC", pnl={"total_realized_pnl": "-5"},
+                            state="CLOSED", context={"shadow": False}, run_mode="paper",
+                            opened_at=T0 - timedelta(minutes=5), closed_at=None)
+    assert (entry_block_reason([newer], params=params, now=T0, asset="BTC", shadow=False,
+                               reset_at=T0 - timedelta(minutes=10)) == "entry_loss_evidence_unavailable")
+    # Missing opened_at with closed_at=None: cannot prove it predates reset -> fails closed.
+    no_open = SimpleNamespace(id="no_open", asset="BTC", pnl={"total_realized_pnl": "-5"},
+                              state="CLOSED", context={"shadow": False}, run_mode="paper",
+                              closed_at=None)
+    assert (entry_block_reason([no_open], params=params, now=T0, asset="BTC", shadow=False,
+                               reset_at=T0) == "entry_loss_evidence_unavailable")

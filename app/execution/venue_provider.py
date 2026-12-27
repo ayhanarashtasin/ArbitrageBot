@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from app.core.clock import Clock
-from app.core.trading_config import PAPER_FEES_BPS, DEFAULT_PAPER_FEE_BPS, ResolvedParams
+from app.core.trading_config import ResolvedParams, paper_fee_fractions
 from app.domain.market import FeeSchedule, InstrumentMeta
 from app.exchanges.base import ExchangeAdapter, ExchangeError
 from app.execution.pair_executor import Leg
@@ -21,7 +21,6 @@ from app.strategy.instruments import parse_market_identifier
 from app.strategy.pairs import PairAnalytics
 
 D = Decimal
-BPS = D(10_000)
 
 
 class UnsupportedVenue(ExchangeError):
@@ -53,10 +52,10 @@ class PaperVenueProvider(VenueProvider):
         return src
 
     def _paper(self, source: ExchangeAdapter, trade_id: str, role: str, params: ResolvedParams) -> PaperVenue:
-        taker_bps, maker_bps = PAPER_FEES_BPS.get(source.name, DEFAULT_PAPER_FEE_BPS)
+        taker_fee, maker_fee = paper_fee_fractions(source.name)
         margin = params.target_notional_per_leg_usd / params.target_leverage
         venue = PaperVenue(source, clock=self._clock, initial_equity_usd=margin * params.paper_account_equity_multiple,
-                           taker_fee=taker_bps / BPS, maker_fee=maker_bps / BPS, fee_verified=False)
+                           taker_fee=taker_fee, maker_fee=maker_fee, fee_verified=False)
         venue.paper_key = f"{trade_id}:{role}"  # type: ignore[attr-defined]
         return venue
 

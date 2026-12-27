@@ -16,7 +16,12 @@ from app.core.trading_config import ResolvedParams
 from app.domain.market import FundingInfo, InstrumentMeta, OrderBook, Side, utcnow
 from app.market_data.volatility import VolScore, entry_allowed
 from app.execution.twap import TwapPlan, make_lot_entry_plan
-from app.strategy.economics import CashflowForecast, forecast_cashflows, supported_horizon_hours
+from app.strategy.economics import (
+    CashflowForecast,
+    forecast_cashflows,
+    historical_positive_run_hours,
+    supported_horizon_hours,
+)
 from app.strategy.executable import (
     VwapResult,
     leg_price_gap_pct,
@@ -73,6 +78,7 @@ class LegData:
     settled_rate_per_hour: Decimal | None = None  # the venue's LAST SETTLED rate (fraction / h); None = not read
     settled_history: tuple[tuple[datetime, Decimal], ...] = ()  # fractions per settlement, with actual times
     predicted_history: tuple[FundingInfo, ...] = ()  # previously observed direct estimates, never settlements
+    maker_fee: Decimal | None = None  # fraction; None falls back to taker_fee in maker forecasts
 
 
 def _fmt(x: Decimal | None, places: int = 8) -> str:
@@ -109,7 +115,7 @@ def zero_delta_mismatch(
             reference_kind = "unavailable"
             comparable = True
             if leg.funding_kind == "settled" and leg.funding_as_of:
-                matching = [(t, r) for t, r in history if t <= leg.funding_as_of
+                matching = [(t, r) for t, r in history if t <= leg.funding_as_of + timedelta(seconds=5)
                             and leg.funding_as_of - t < timedelta(hours=float(leg.funding_interval_hours))]
                 if matching:
                     reference_at, rate = max(matching, key=lambda p: p[0])
@@ -133,6 +139,22 @@ def zero_delta_mismatch(
                     reference, reference_at = direct.rate_per_hour, direct.source_time or direct.received_at
                     comparable = abs((reference_at - leg.funding_as_of).total_seconds()) <= 60
                     reference_kind = "current_estimate" if comparable else "later_estimate"
+                else:
+                    # A predicted snapshot taken immediately before settlement (e.g. HH:59:xx right before HH+1:00:00)
+                    # can be verified against that period's finalized settlement once the clock rolls over.
+                    # Settlements hours later still cannot validate an earlier running estimate.
+                    near_end = [
+                        (t, r) for t, r in history
+                        if (leg.next_funding_time is None
+                            or abs((t - leg.next_funding_time).total_seconds()) <= 5)
+                        and timedelta(seconds=-5) <= t - leg.funding_as_of <= timedelta(minutes=2)
+                    ]
+                    if near_end:
+                        reference_at, rate = min(near_end, key=lambda p: abs((p[0] - leg.funding_as_of).total_seconds()))
+                        reference = rate / leg.funding_interval_hours
+                        reference_kind = "settled_at_period_end"
+                        # Final-minute premium drift is not a hard mismatch; wait if it exceeds tolerance.
+                        comparable = False
                 # A final settled payment is not the historical running estimate. Missing comparable evidence waits.
             checks.append(Check(f"{label}_funding_reference_available", reference is not None,
                 f"kind={leg.funding_kind} as_of={leg.funding_as_of} next={leg.next_funding_time}",
@@ -160,20 +182,30 @@ def entry_economics(
     instant_entry: bool = False,
 ) -> tuple[CashflowForecast, dict[str, str]]:
     """Shared admission/incremental-slice estimate. Never extend the original deadline after a wait."""
-    horizon = supported_horizon_hours(pair.stats, params.expected_hold_hours, params.max_hold_hours)
+    exec_mode = params.paper_execution_mode if (params.run_mode == "paper" and not instant_entry) else "taker"
+    horizon = supported_horizon_hours(
+        pair.stats, params.expected_hold_hours, params.max_hold_hours,
+        estimator=params.horizon_estimator, bridge_max_gap_hours=params.horizon_bridge_max_gap_hours,
+    )
     net_h = short.funding.rate_per_hour - long.funding.rate_per_hour
     conservative = min(net_h, pair.stats.mean / 100, pair.stats.median / 100) if pair.stats else net_h
     metrics = {"forecast_model": "settlement_twap_v1", "expected_hold_hours": str(params.expected_hold_hours),
                "conservative_net_funding_per_hour": str(conservative),
+               "execution_mode": exec_mode, "horizon_estimator": params.horizon_estimator,
                "income_assumption": "estimated venue settlement cashflows on scheduled equal-base TWAP exposure; "
                                      "historical positive-run horizon cap; future rates, intervals and exit books may change"}
     if instant_entry:
         metrics.update(forecast_model="settlement_instant_paper_v1",
-                       income_assumption="estimated venue settlement cashflows after immediate paired paper entry; "
-                                         "future rates, intervals and exit books may change")
+                        income_assumption="estimated venue settlement cashflows after immediate paired paper entry; "
+                                          "future rates, intervals and exit books may change")
+    elif exec_mode != "taker":
+        metrics["forecast_model"] = "settlement_twap_maker_fallback_v1"
+        metrics["income_assumption"] += "; costs budget for taker fallback on the quoted books"
     if horizon is None:
         return CashflowForecast(False, "funding_persistence_unavailable"), metrics
-    historical_run = pair.stats.median_positive_edge_streak_hours
+    historical_run = historical_positive_run_hours(
+        pair.stats, estimator=params.horizon_estimator, bridge_max_gap_hours=params.horizon_bridge_max_gap_hours,
+    )
     if historical_run is None:
         historical_run = D(max(0, pair.stats.longest_positive_edge_streak - 1))
     exit_start = exit_start or now + timedelta(seconds=float(horizon * 3600))
@@ -183,6 +215,10 @@ def entry_economics(
                    forecast_horizon_cap_hours=str(horizon),
                    long_taker_fee=str(long.taker_fee), short_taker_fee=str(short.taker_fee),
                    fees_verified=str(long.fee_verified and short.fee_verified))
+    if long.maker_fee is not None:
+        metrics["long_maker_fee"] = str(long.maker_fee)
+    if short.maker_fee is not None:
+        metrics["short_maker_fee"] = str(short.maker_fee)
     if entries is None:
         ref = max(p for p in (long.book.best_bid, long.book.best_ask, short.book.best_bid, short.book.best_ask) if p)
         try:
@@ -196,7 +232,8 @@ def entry_economics(
         exit_minutes=params.normal_exit_duration_minutes, child_cap=params.twap_max_child_notional_usd,
         long_book=long.book, short_book=short.book, long_funding=long.funding, short_funding=short.funding,
         long_fee=long.taker_fee, short_fee=short.taker_fee, conservative_edge_per_hour=conservative,
-        instant_entry=instant_entry)
+        instant_entry=instant_entry, long_maker_fee=long.maker_fee, short_maker_fee=short.maker_fee,
+        execution_mode=exec_mode, maker_adverse_selection_bps=params.paper_maker_adverse_selection_bps)
     metrics.update(forecast_status="available" if forecast.available else "unavailable", forecast_reason=forecast.reason)
     if not forecast.available:
         return forecast, metrics
@@ -308,6 +345,7 @@ def evaluate_entry(
         # 3b. Both legs must be able to hold the SAME quantity within the child cap.
         lot = common_lot(long.meta.qty_step, short.meta.qty_step)
         q = equal_quantity(child, lp, sp, lot)
+        slice_q = q
         fits = (q > 0 and q >= long.meta.min_qty and q >= short.meta.min_qty
                 and (long.meta.min_notional is None or q * lp >= long.meta.min_notional)
                 and (short.meta.min_notional is None or q * sp >= short.meta.min_notional))
@@ -316,6 +354,7 @@ def evaluate_entry(
     else:
         # The immediate paper planner already checked venue minimums, shared depth, slippage and child caps.
         qty = sum(instant_plan.slice_qty, D(0))
+        slice_q = max(instant_plan.slice_qty, default=D(0))
         lp = vwap_for_quantity(long.book, Side.BUY, qty)
         sp = vwap_for_quantity(short.book, Side.SELL, qty)
         add("instant_entry_depth", lp is not None and sp is not None, qty, "full paired quantity available")
@@ -337,6 +376,98 @@ def evaluate_entry(
     add("negative_spread_within_8h_median_funding", passes, f"cost={_fmt(neg_cost)}",
         f"<= {_fmt(expected_median_funding)} (8 h of 7-day median)")
 
+    # 4b. Optional entry quality, microstructure and settlement-window gates (all no-ops at default config)
+    if params.min_positive_edge_ratio is not None:
+        ratio = pair.stats.positive_edge_ratio if pair.stats else None
+        add("positive_edge_ratio", ratio is not None and ratio >= params.min_positive_edge_ratio,
+            _fmt(ratio, 4), f">= {params.min_positive_edge_ratio}")
+    if params.min_median_7d_apr_pct is not None:
+        med_apr = pair.stats.median * D(8760) if pair.stats else None
+        add("median_7d_apr_min", med_apr is not None and med_apr >= params.min_median_7d_apr_pct,
+            "n/a" if med_apr is None else f"{med_apr:.2f}%", f">= {params.min_median_7d_apr_pct}%")
+    if params.require_same_funding_interval:
+        add("funding_intervals_match", long.funding.interval_hours == short.funding.interval_hours,
+            f"long={long.funding.interval_hours}h short={short.funding.interval_hours}h", "equal")
+
+    rt_crossing_spread_bps: Decimal | None = None
+    entry_mid_basis_bps: Decimal | None = None
+    if (long.book.best_bid is not None and long.book.best_ask is not None
+            and short.book.best_bid is not None and short.book.best_ask is not None):
+        lm = (long.book.best_bid + long.book.best_ask) / 2
+        sm = (short.book.best_bid + short.book.best_ask) / 2
+        if lm > 0 and sm > 0:
+            entry_mid_basis_bps = (sm - lm) / ((lm + sm) / 2) * D(10_000)
+            metrics["entry_mid_basis_bps"] = _fmt(entry_mid_basis_bps, 4)
+            if slice_q > 0:
+                lb_1 = vwap_for_quantity(long.book, Side.BUY, slice_q)
+                ls_1 = vwap_for_quantity(long.book, Side.SELL, slice_q)
+                sb_1 = vwap_for_quantity(short.book, Side.BUY, slice_q)
+                ss_1 = vwap_for_quantity(short.book, Side.SELL, slice_q)
+            else:
+                lb_1 = lp
+                ls_1 = vwap_for_notional(long.book, Side.SELL, child).vwap
+                sb_1 = vwap_for_notional(short.book, Side.BUY, child).vwap
+                ss_1 = sp
+            if lb_1 is not None and ls_1 is not None and sb_1 is not None and ss_1 is not None:
+                rt_crossing_spread_bps = ((lb_1 - ls_1) / lm + (sb_1 - ss_1) / sm) * D(10_000)
+                metrics["rt_crossing_spread_bps"] = _fmt(rt_crossing_spread_bps, 4)
+    if params.max_round_trip_crossing_spread_bps is not None:
+        add("round_trip_crossing_spread",
+            rt_crossing_spread_bps is not None
+            and rt_crossing_spread_bps <= params.max_round_trip_crossing_spread_bps,
+            "n/a" if rt_crossing_spread_bps is None else f"{rt_crossing_spread_bps:.3f}bps",
+            f"<= {params.max_round_trip_crossing_spread_bps}bps")
+    if params.min_entry_mid_basis_bps is not None:
+        add("entry_mid_basis",
+            entry_mid_basis_bps is not None and entry_mid_basis_bps >= params.min_entry_mid_basis_bps,
+            "n/a" if entry_mid_basis_bps is None else f"{entry_mid_basis_bps:.3f}bps",
+            f">= {params.min_entry_mid_basis_bps}bps")
+
+    if params.entry_settlement_buffer_minutes > 0 or params.entry_max_hours_to_first_settlement is not None:
+        window_ok = True
+        window_val_parts: list[str] = []
+        window_lim_parts: list[str] = []
+        if params.entry_settlement_buffer_minutes > 0:
+            buf = timedelta(minutes=params.entry_settlement_buffer_minutes)
+            window_lim_parts.append(f"> {params.entry_settlement_buffer_minutes}m buffer")
+            times = (long.funding.next_funding_time, short.funding.next_funding_time)
+            if any(t is None for t in times):
+                window_ok = False
+                window_val_parts.append("next_funding_time unavailable")
+            else:
+                rems = [t - now for t in times]
+                near = [r for r in rems if timedelta(0) < r <= buf]
+                if near:
+                    window_ok = False
+                    min_m = min(near).total_seconds() / 60
+                    window_val_parts.append(f"settlement in {min_m:.1f}m")
+                else:
+                    min_m = min(r.total_seconds() / 60 for r in rems)
+                    window_val_parts.append(f"nearest settlement in {min_m:.1f}m")
+        if params.entry_max_hours_to_first_settlement is not None:
+            receiving = []
+            if short.funding.funding_rate > 0:
+                receiving.append(short.funding)
+            if long.funding.funding_rate < 0:
+                receiving.append(long.funding)
+            if not receiving:
+                receiving = [long.funding, short.funding]
+            valid_rec = [f for f in receiving if f.next_funding_time is not None and f.next_funding_time > now]
+            if not valid_rec:
+                window_ok = False
+                window_val_parts.append("receiving next_funding_time unavailable")
+                window_lim_parts.append(f"<= {params.entry_max_hours_to_first_settlement}h")
+            else:
+                earliest = min(f.next_funding_time for f in valid_rec)
+                min_interval = min(f.interval_hours for f in valid_rec)
+                effective_limit = max(params.entry_max_hours_to_first_settlement, min_interval / D(2))
+                hours_to_first = D(str((earliest - now).total_seconds())) / D(3600)
+                if hours_to_first > effective_limit:
+                    window_ok = False
+                window_val_parts.append(f"{hours_to_first:.2f}h to first receiving settlement")
+                window_lim_parts.append(f"<= {effective_limit}h")
+        add("entry_settlement_window", window_ok, "; ".join(window_val_parts), "; ".join(window_lim_parts), "wait")
+
     # Live orders may only be sized on fees read from the venue's account API (section 20). Paper may assume.
     if params.run_mode == "live":
         add("fees_verified", long.fee_verified and short.fee_verified,
@@ -349,10 +480,22 @@ def evaluate_entry(
     metrics.update(economics)
     add("profit_forecast_available", forecast.available, forecast.reason or "available",
         "funding clocks, persistence evidence and executable entry/exit books available", "wait")
+    surcharge = (
+        params.asymmetric_interval_edge_surcharge_bps
+        if long.funding.interval_hours != short.funding.interval_hours
+        else D(0)
+    )
+    required_net_edge_bps = params.min_expected_net_edge_bps + surcharge
+    edge_limit = (
+        f">= {required_net_edge_bps}bps (base {params.min_expected_net_edge_bps}bps + "
+        f"{surcharge}bps asymmetric interval surcharge) and positive estimated net income"
+        if surcharge > 0
+        else f">= {params.min_expected_net_edge_bps}bps and positive estimated net income"
+    )
     add("expected_net_edge", forecast.available and forecast.notional > 0 and forecast.net > 0
-        and forecast.net_bps >= params.min_expected_net_edge_bps,
+        and forecast.net_bps >= required_net_edge_bps,
         f"{forecast.net_bps:.2f}bps" if forecast.available else "unavailable",
-        f">= {params.min_expected_net_edge_bps}bps and positive estimated net income",
+        edge_limit,
         "reject" if forecast.available else "wait")
 
     # 6. Volatility filter (LOCKED, 60): a failure means WAIT, not reject

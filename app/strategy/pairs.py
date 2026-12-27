@@ -9,6 +9,7 @@ Not computed because Zero Delta's chart has no such series: basis metrics, provi
 These fields stay None and are never invented.
 """
 
+import statistics
 from datetime import datetime
 from decimal import Decimal
 from itertools import combinations
@@ -100,8 +101,8 @@ def _series(obs: tuple[ZeroDeltaFundingObservation, ...]) -> dict[datetime, Deci
 
 
 def generate_pairs(analysis: AssetAnalysis, settings: ZeroDeltaSettings, *,
-                   as_of: datetime | None = None) -> list[PairAnalytics]:
-    """All compatible pairs of eligible markets, each oriented so the mean edge is >= 0.
+                   as_of: datetime | None = None, orient_by: str = "mean") -> list[PairAnalytics]:
+    """All compatible pairs of eligible markets, each oriented so the configured edge metric is >= 0.
 
     `as_of` rebuilds the pairs as they looked at that moment: only history up to it is used (so the 7-day window
     ends there) and each leg's "current" funding is its hourly value at that moment instead of today's snapshot.
@@ -132,9 +133,15 @@ def generate_pairs(analysis: AssetAnalysis, settings: ZeroDeltaSettings, *,
             requested_end=as_of or analysis.analysis_end,
         )
 
-        mean_ab = sum((v for _, v in window), Decimal(0)) / len(window) if window else Decimal(0)
-        # Orient so the hedge earns on average: short the venue with the higher mean funding.
-        long_m, short_m, sign = (a, b, 1) if mean_ab >= 0 else (b, a, -1)
+        raw = [v for _, v in window]
+        mean_ab = sum(raw, Decimal(0)) / len(raw) if raw else Decimal(0)
+        if orient_by == "median" and raw:
+            med_ab = statistics.median(raw)
+            orient_val = med_ab if med_ab != 0 else mean_ab
+        else:
+            orient_val = mean_ab
+        # Orient so the hedge earns on the configured metric: short the venue with higher funding.
+        long_m, short_m, sign = (a, b, 1) if orient_val >= 0 else (b, a, -1)
         edges = [sign * v for _, v in window]
         stats = compute_edge_stats(edges, [t for t, _ in window]) if coverage.status == "OK" else None
 

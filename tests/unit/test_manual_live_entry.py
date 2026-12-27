@@ -19,7 +19,7 @@ from tests.execution.test_live import SimPrivate
 from tests.execution.test_scanner import Rig, calm_closes, wild_closes
 from tests.unit.helpers import book
 from tests.unit.test_runtime import live_kw
-from tests.unit.test_telegram_commands import FakeTelegram, message, tap, telegram
+from tests.unit.test_telegram_commands import FakeTelegram, hold, message, tap, telegram
 
 LIVE = "[LIVE] "
 REQUEST = {"source": "telegram", "user_id": 1, "update_id": 7}
@@ -141,6 +141,22 @@ def test_a_manual_live_trade_is_refused_by_the_kill_switch_readiness_and_safety_
         else:
             asyncio.run(rig.scanner.open_route("BTC", "L", "S", request=REQUEST))
     assert rig.repo.all_trades() == [] and all(not v.placed for v in rig.venue.values())
+
+
+def test_a_live_coin_keeps_one_manual_trade_whatever_the_route():
+    """Paper allows one manual trade per route (project.md section 86); live does not. A real venue holds one position
+    per coin, so two routes sharing a venue would merge or cancel their legs."""
+    rig = live_rig()
+    hold(rig, "arb0009", "Gate", "OKX", asset="BTC", run_mode="live")
+    with pytest.raises(ManualEntryRejected,
+                       match=r"BTC Long Gate / Short OKX is already open \(arb0009\)\. One live trade per coin\."):
+        asyncio.run(rig.scanner.open_route("BTC", "L", "S", request=REQUEST))
+    assert [t.id for t in rig.repo.all_trades()] == ["arb0009"] and all(not v.placed for v in rig.venue.values())
+    fake = FakeTelegram([[message(rig.clock, "/open live btc")]])
+    asyncio.run(telegram(rig, fake, live_trading=True).run(fake.stop))
+    assert fake.menus == [] and fake.replies == [
+        LIVE + "BTC already has an open trade arb0009 (Long Gate / Short OKX). One live trade per coin. "
+        "Nothing was opened."]
 
 
 def test_open_live_from_telegram_reports_the_filled_entry():

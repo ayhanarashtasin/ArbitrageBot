@@ -237,6 +237,16 @@ def create_app(runtime: Runtime | None = None, *, start_runner: bool = True) -> 
         rt().kill.clear_flatten(body.actor, body.reason)
         return {"emergency_flatten": False, "note": "new entries stay paused until resume-entries"}
 
+    @app.post("/admin/clear-block-new-trades", dependencies=[Depends(admin)])
+    def clear_block_new_trades(body: AdminAction):
+        r = rt()
+        try:
+            return r.engine.clear_block_new_trades(body.actor, body.reason)
+        except DB_OUTAGE_ERRORS as exc:
+            raise HTTPException(503, "cannot clear block_new_trades while the database is unavailable") from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, r.notifier.scrub(str(exc))) from exc
+
     @app.post("/admin/reset-loss-guards", dependencies=[Depends(admin)])
     def reset_loss_guards(body: AdminAction):
         # One real transaction, not buffered: a failed acknowledgement must never clear a guard later.
